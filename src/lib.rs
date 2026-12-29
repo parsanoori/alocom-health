@@ -1,5 +1,6 @@
 pub mod config;
 pub mod connection;
+pub mod diagnostics;
 pub mod engineio;
 pub mod logging;
 pub mod mock;
