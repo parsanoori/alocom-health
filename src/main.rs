@@ -27,9 +27,35 @@ async fn main() -> Result<()> {
     };
     if let Some(address) = debug_address {
         start_deadline(cli.duration, &stop);
-        return passive::run_target_mode(&address, cli.cdp_target.as_deref(), stop, cli.tui).await;
+        let thresholds = wsping::diagnostics::HealthThresholds {
+            cpu_percent: cli.health_cpu_percent,
+            memory_percent: cli.health_memory_percent,
+            loss_percent: cli.health_loss_percent,
+            jitter_ms: cli.health_jitter_ms,
+        };
+        anyhow::ensure!(
+            (0.0..=100.0).contains(&thresholds.cpu_percent)
+                && (0.0..=100.0).contains(&thresholds.memory_percent)
+                && (0.0..=100.0).contains(&thresholds.loss_percent)
+                && thresholds.jitter_ms.is_finite()
+                && thresholds.jitter_ms > 0.0,
+            "invalid health thresholds"
+        );
+        let options = passive::DiagnosticOptions {
+            rtc_dump: cli.rtc_dump.clone(),
+            report: cli.diagnostic_report.clone(),
+            thresholds,
+        };
+        return passive::run_target_diagnostics(
+            &address,
+            cli.cdp_target.as_deref(),
+            stop,
+            cli.tui,
+            options,
+        )
+        .await;
     }
-    if cli.cdp_target.is_some() {
+    if cli.cdp_target.is_some() || cli.rtc_dump.is_some() || cli.diagnostic_report.is_some() {
         anyhow::bail!("--cdp-target requires --cdp or --cdp-active-port");
     }
     let (settings, endpoints) = Config::load(&cli)?;

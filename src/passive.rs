@@ -1,4 +1,7 @@
 use crate::{
+    diagnostics::{
+        Diagnostics, HealthThresholds, Host, HostSampler, MediaObserver, RtcDump, RtcReader,
+    },
     engineio::Opening,
     ui::{Action, Dashboard},
 };
@@ -7,7 +10,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{IsTerminal, Read},
     path::Path,
     time::{Duration, Instant},
@@ -20,7 +23,7 @@ use url::Url;
 const HISTORY_LIMIT: usize = 120;
 const SOCKET_LIMIT: usize = 256;
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, serde::Serialize)]
 pub struct PassiveSocket {
     pub ordinal: u64,
     pub host: Option<String>,
@@ -34,6 +37,7 @@ pub struct PassiveSocket {
     pub tx_bytes_s: f64,
     pub heartbeat_count: u64,
     pub heartbeat_expected_ms: Option<u64>,
+    pub heartbeat_timeout_ms: Option<u64>,
     pub heartbeat_interval_ms: Option<f64>,
     pub heartbeat_variation_ms: Option<f64>,
     pub heartbeat_min_ms: Option<f64>,
@@ -57,12 +61,13 @@ impl PassiveSocket {
         )
     }
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize)]
 pub struct PassiveSnapshot {
     pub sockets: Vec<PassiveSocket>,
     pub elapsed_s: f64,
     pub events: VecDeque<String>,
     pub status: String,
+    pub diagnostics: Diagnostics,
 }
 
 struct Counters {
@@ -115,6 +120,7 @@ impl Counters {
                 && let Some(opening) = Opening::parse(payload)
             {
                 self.stats.heartbeat_expected_ms = Some(opening.ping_interval);
+                self.stats.heartbeat_timeout_ms = Some(opening.ping_timeout);
             }
             if opcode == 1
                 && payload == "2"
@@ -207,6 +213,7 @@ impl Counters {
     fn reset(&mut self, now: Instant) {
         let mut replacement = Self::new(self.stats.ordinal, self.stats.host.clone(), now);
         replacement.stats.heartbeat_expected_ms = self.stats.heartbeat_expected_ms;
+        replacement.stats.heartbeat_timeout_ms = self.stats.heartbeat_timeout_ms;
         replacement.stats.closed = self.stats.closed;
         *self = replacement;
     }
@@ -317,6 +324,7 @@ impl Observer {
             elapsed_s: now.saturating_duration_since(self.start).as_secs_f64(),
             events: self.events.clone(),
             status: self.status.clone(),
+            diagnostics: Diagnostics::default(),
         }
     }
     fn reset(&mut self) {
@@ -467,12 +475,40 @@ pub async fn run_target(address: &str, page: Option<&str>, stop: CancellationTok
     run_target_mode(address, page, stop, false).await
 }
 
+#[derive(Default)]
+pub struct DiagnosticOptions {
+    pub rtc_dump: Option<std::path::PathBuf>,
+    pub report: Option<std::path::PathBuf>,
+    pub thresholds: HealthThresholds,
+}
 pub async fn run_target_mode(
     address: &str,
     page: Option<&str>,
     stop: CancellationToken,
     tui: bool,
 ) -> Result<()> {
+    run_target_diagnostics(address, page, stop, tui, DiagnosticOptions::default()).await
+}
+pub async fn run_target_diagnostics(
+    address: &str,
+    page: Option<&str>,
+    stop: CancellationToken,
+    tui: bool,
+    options: DiagnosticOptions,
+) -> Result<()> {
+    let diagnostics = tui || options.report.is_some() || options.rtc_dump.is_some();
+    let rtc_page = page.unwrap_or("").to_owned();
+    let mut report_file = if let Some(path) = &options.report {
+        Some(
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .await?,
+        )
+    } else {
+        None
+    };
     if tui && (!std::io::stdout().is_terminal() || !std::io::stdin().is_terminal()) {
         bail!("TUI requires an interactive terminal");
     }
@@ -524,6 +560,13 @@ pub async fn run_target_mode(
         enable["sessionId"] = json!(session);
     }
     send_command(&mut ws, enable).await?;
+    if diagnostics {
+        let mut media = json!({"id":4,"method":"Media.enable"});
+        if let Some(session) = &session {
+            media["sessionId"] = json!(session);
+        }
+        send_command(&mut ws, media).await?;
+    }
     println!(
         "Passive CDP observation. Native RTT unavailable. Existing sockets may be unidentified."
     );
@@ -536,13 +579,55 @@ pub async fn run_target_mode(
     let (reset, reset_rx) = watch::channel(0_u64);
     let (snapshots, reader) = watch::channel(PassiveSnapshot::default());
     let worker_stop = stop.clone();
-    let worker = tokio::spawn(observe(ws, session, worker_stop, snapshots, reset_rx, !tui));
+    let (host_tx, host_rx) = watch::channel((Host::default(), RtcDump::default()));
+    let sampler_stop = stop.clone();
+    let rtc_path = options.rtc_dump;
+    let sampler = if diagnostics {
+        Some(tokio::task::spawn_blocking(move || {
+            let mut host = HostSampler::new();
+            let mut rtc = rtc_path.map(|path| RtcReader::new(path, rtc_page));
+            while !sampler_stop.is_cancelled() {
+                std::thread::sleep(Duration::from_secs(1));
+                host_tx.send_replace((
+                    host.sample(),
+                    rtc.as_mut()
+                        .map_or_else(RtcDump::default, RtcReader::sample),
+                ));
+            }
+        }))
+    } else {
+        None
+    };
+    let worker = tokio::spawn(observe(
+        ws,
+        session,
+        worker_stop,
+        snapshots,
+        reset_rx,
+        !tui,
+        (host_rx, options.thresholds),
+    ));
+
     let ui_result: Result<()> = async {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut frozen = None;
+        let mut report_second = None;
         while !worker.is_finished() {
             tick.tick().await;
+            if let Some(file) = &mut report_file {
+                use tokio::io::AsyncWriteExt;
+                let snapshot = reader.borrow().clone();
+                let second = snapshot.elapsed_s as u64;
+                if report_second != Some(second) {
+                    let mut row = serde_json::to_vec(
+                        &json!({"utc":chrono::Utc::now().to_rfc3339(),"snapshot":snapshot}),
+                    )?;
+                    row.push(b'\n');
+                    file.write_all(&row).await?;
+                    report_second = Some(second);
+                }
+            }
             if let Some(ui) = &mut dashboard {
                 let count = reader.borrow().sockets.len();
                 match ui.input(count)? {
@@ -561,6 +646,13 @@ pub async fn run_target_mode(
     .await;
     stop.cancel();
     let result = worker.await?;
+    if let Some(sampler) = sampler {
+        sampler.await?;
+    }
+    if let Some(file) = &mut report_file {
+        use tokio::io::AsyncWriteExt;
+        file.flush().await?;
+    }
     drop(dashboard);
     let final_snapshot = reader.borrow().clone();
     println!("Passive final statistics (native RTT unavailable)");
@@ -592,8 +684,12 @@ async fn observe(
     snapshots: watch::Sender<PassiveSnapshot>,
     mut reset: watch::Receiver<u64>,
     console: bool,
+    telemetry: (watch::Receiver<(Host, RtcDump)>, HealthThresholds),
 ) -> Result<()> {
+    let (host, thresholds) = telemetry;
+    let mut media = MediaObserver::default();
     let mut observer = Observer::new();
+    let mut active_alerts = HashSet::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut report = tokio::time::interval(Duration::from_secs(5));
@@ -604,7 +700,15 @@ async fn observe(
             changed = reset.changed() => {
                 if changed.is_ok() { observer.reset(); observer.event("statistics reset".into(), console); }
             }
-            _ = tick.tick() => { snapshots.send_replace(observer.snapshot()); }
+            _ = tick.tick() => { let mut snapshot = observer.snapshot();
+                let (system,rtc) = host.borrow().clone();
+                snapshot.diagnostics = Diagnostics {host:system,rtc,media:media.snapshot(),thresholds:thresholds.clone()};
+                let alerts = health_alerts(&snapshot);
+                for alert in alerts.difference(&active_alerts) { observer.event(format!("WARNING: {alert}"), console); }
+                for alert in active_alerts.difference(&alerts) { observer.event(format!("No longer flagged: {alert}"), console); }
+                active_alerts = alerts;
+                snapshot.events = observer.events.clone();
+                snapshots.send_replace(snapshot); }
             _ = report.tick(), if console => {
                 if observer.sockets.is_empty() { println!("Waiting for WebSocket frame events from the selected page."); }
                 let mut sockets = observer.sockets.values().map(|c| &c.stats).collect::<Vec<_>>();
@@ -628,20 +732,86 @@ async fn observe(
                     break Ok(());
                 }
                 if session.as_deref() != value["sessionId"].as_str() { continue; }
+                if value["id"] == 4 { media.state.enabled = value.get("error").is_none(); }
                 if value["id"] == 1 {
                     if value.get("error").is_some() { break Err(anyhow::anyhow!("CDP Network.enable rejected")); }
                     observer.status = "observing".into();
                     observer.event("Network observation enabled".into(), console);
                 }
                 if value["method"] == "Inspector.detached" { break Ok(()); }
-                if let Some(method) = value["method"].as_str() { observer.process(method, &value["params"], console); }
+                if let Some(method) = value["method"].as_str() { media.process(method, &value["params"]); observer.process(method, &value["params"], console); }
             }
         }
     };
     observer.status = "stopped".into();
-    snapshots.send_replace(observer.snapshot());
+    let mut snapshot = observer.snapshot();
+    let (system, rtc) = host.borrow().clone();
+    snapshot.diagnostics = Diagnostics {
+        host: system,
+        rtc,
+        media: media.snapshot(),
+        thresholds: thresholds.clone(),
+    };
+    snapshots.send_replace(snapshot);
     let _ = timeout(Duration::from_millis(500), ws.close(None)).await;
     result
+}
+
+fn health_alerts(snapshot: &PassiveSnapshot) -> HashSet<String> {
+    let d = &snapshot.diagnostics;
+    let mut alerts = HashSet::new();
+    if d.host
+        .cpu_percent
+        .is_some_and(|v| v as f64 >= d.thresholds.cpu_percent)
+    {
+        alerts.insert("Host CPU exceeds threshold".into());
+    }
+    if d.host
+        .memory_percent
+        .is_some_and(|v| v >= d.thresholds.memory_percent)
+    {
+        alerts.insert("Host memory exceeds threshold".into());
+    }
+    for socket in &snapshot.sockets {
+        if !socket.closed
+            && let Some(age) = socket.heartbeat_age_s
+        {
+            if let Some((interval, timeout)) = socket
+                .heartbeat_expected_ms
+                .zip(socket.heartbeat_timeout_ms)
+            {
+                if age * 1000.0 > (interval + timeout) as f64 {
+                    alerts.insert(format!("{} heartbeat deadline exceeded", socket.label()));
+                }
+            } else if socket
+                .heartbeat_avg_ms
+                .is_some_and(|v| age * 1000.0 > v + 5000.0)
+            {
+                alerts.insert(format!(
+                    "{} heartbeat late vs observed interval",
+                    socket.label()
+                ));
+            }
+        }
+    }
+    for p in &d.media.players {
+        if p.buffering == Some(true) {
+            alerts.insert(format!("Player #{} reports buffering", p.number));
+        }
+    }
+    if d.rtc.age_s.is_some_and(|age| age <= 15.0) {
+        for (i, t) in d.rtc.tracks.iter().enumerate() {
+            if t.packet_loss_percent
+                .is_some_and(|v| v >= d.thresholds.loss_percent)
+            {
+                alerts.insert(format!("RTP track #{} loss exceeds threshold", i + 1));
+            }
+            if t.jitter_ms.is_some_and(|v| v >= d.thresholds.jitter_ms) {
+                alerts.insert(format!("RTP track #{} jitter exceeds threshold", i + 1));
+            }
+        }
+    }
+    alerts
 }
 
 #[cfg(test)]

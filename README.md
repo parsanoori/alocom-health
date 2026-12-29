@@ -225,7 +225,7 @@ All automated network tests use ephemeral loopback ports, never the Alocom confi
 
 ### Verification on Apple Silicon
 
-The project was built and verified locally on macOS arm64 with Rust 1.90.0. The five requested Cargo commands completed successfully, including Clippy with warnings denied and an optimized release build. The tests reported **13 passed, 0 failed** (six unit tests and seven integration tests).
+The project was built and verified locally on macOS arm64 with Rust 1.90.0. The five requested Cargo commands completed successfully, including Clippy with warnings denied and an optimized release build. The tests reported **16 passed, 0 failed** (nine unit tests and seven integration tests).
 
 A separate release-binary smoke test used two loopback mock servers with a 250 ms probe interval and 500 ms timeout. One run reported:
 
@@ -237,3 +237,52 @@ A separate release-binary smoke test used two loopback mock servers with a 250 m
 The smoke test verified both log formats, rotation, summary files and color-free redirected output. The release dashboard was exercised in a 144×42 pseudo-terminal, then resized to 100×40. The captured terminal rendering showed both endpoint panels, P95/P99, colored RTT/jitter graphs, heartbeat metrics, histogram counts and recent events. Pause, graph/log/help toggles, selection, reset and quit were exercised; the alternate screen and original terminal attributes were restored on exit. The passive observer was tested with simulated page and browser-level CDP targets. Those tests did not access a real browser or live production endpoints.
 
 The passive TUI was additionally exercised with a loopback-only simulated browser debugger. The terminal smoke test verified both stable socket panels, frame-rate graphs, heartbeat interval and browser response metrics, pause, resize, reset, quit, and terminal restoration.
+
+### Media and network health
+
+The passive TUI includes a host and media overview. Press `m` to switch between
+the WebSocket view and the media/network detail view. The host sampler reads
+local interface counters, system CPU and memory, and the macOS aggregate TCP
+retransmission counter where permitted. Interface rates are measured throughput
+in megabits per second. A VPN and its underlying interface may show overlapping
+traffic; the graph uses the busiest interface rather than summing them. No
+bandwidth tests, download probes or application traffic are sent.
+
+The CDP Media domain provides player properties and observed buffering/errors,
+when Chromium exposes them. HTTP media throughput counts only requests marked
+Media by CDP and is not a WebRTC bitrate measurement. Existing players can be
+reported by Media.enable. Players may expose resolution, bitrate and frame
+rate, but WebRTC RTP statistics are not available through the CDP Media domain.
+
+For RTP stats, open `brave://webrtc-internals` in a separate tab and use its
+**Download the PeerConnection updates and stats data** control. Save the JSON to
+a file you explicitly choose. Do not enable audio recording or packet recording.
+The observer can read that file and refresh its measurements when you replace
+it with a newer export. Only the peer connections matching the selected page URL
+are considered. The dashboard shows export age; this is a snapshot of browser
+telemetry, not a live getStats subscription. The input dump itself may contain
+private URLs and network details, so keep it private.
+
+```sh
+wsping --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
+  --cdp-target 'https://example.org/webinar' --tui \
+  --rtc-dump /path/to/webrtc_internals_dump.txt \
+  --diagnostic-report "diagnostics-$(date +%Y%m%d-%H%M%S).jsonl"
+```
+
+Omit `--rtc-dump` to observe available browser media and host measurements
+without an export. The optional JSONL report includes UTC timestamps, WebSocket
+metrics, media metrics and host throughput, aligned by snapshot. It contains no
+application payloads or complete authenticated URLs. Existing report files are
+protected against overwriting. Use `--health-cpu-percent 85`, `--health-memory-percent 90`,
+`--health-loss-percent 3`, and `--health-jitter-ms 30` to set warning thresholds.
+The colored indicators are operational heuristics, not a guarantee of media
+quality. Packet loss is the change in RTP lost packets divided by the change in
+received plus lost packets; bitrate and jitter-buffer delay use counter deltas
+where timestamps and both samples are available. Candidate-pair RTT and bandwidth
+estimates are displayed only for one unambiguous nominated successful pair.
+
+Sources: [CDP Media domain](https://chromedevtools.github.io/devtools-protocol/tot/Media/),
+[Chrome media panel](https://developer.chrome.com/docs/devtools/media-panel/).
+
+The recent-event panel records threshold transitions for host CPU/memory, observed media buffering, fresh RTP loss/jitter and heartbeat deadlines. For pre-existing sockets whose opening handshake was unavailable, a heartbeat alert uses the observed average plus five seconds and is explicitly identified as a heuristic. A stale WebRTC export is displayed in gray.

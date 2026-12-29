@@ -31,6 +31,7 @@ pub struct Dashboard {
     logs: bool,
     help: bool,
     selected: usize,
+    diagnostics_view: bool,
 }
 pub enum Action {
     None,
@@ -57,6 +58,7 @@ impl Dashboard {
                 logs: true,
                 help: false,
                 selected: 0,
+                diagnostics_view: false,
             }),
             Err(error) => {
                 restore();
@@ -87,6 +89,7 @@ impl Dashboard {
                     KeyCode::Char('g') => self.graphs = !self.graphs,
                     KeyCode::Char('l') => self.logs = !self.logs,
                     KeyCode::Char('h') => self.help = !self.help,
+                    KeyCode::Char('m') => self.diagnostics_view = !self.diagnostics_view,
                     _ => {}
                 },
                 TerminalEvent::Resize(_, _) => {
@@ -219,6 +222,7 @@ impl Dashboard {
         let logs = self.logs;
         let paused = self.paused;
         let help = self.help;
+        let diagnostics_view = self.diagnostics_view;
         self.terminal.draw(|f| {
             let log_height = if logs && f.area().height >= 30 {
                 6
@@ -229,6 +233,7 @@ impl Dashboard {
             };
             let rows = Layout::vertical([
                 Constraint::Length(2),
+                Constraint::Length(3),
                 Constraint::Min(0),
                 Constraint::Length(log_height),
                 Constraint::Length(1),
@@ -263,7 +268,16 @@ impl Dashboard {
                 Paragraph::new(header).style(Style::default().fg(Color::Cyan)),
                 rows[0],
             );
-            if snapshot.sockets.is_empty() {
+            let d = &snapshot.diagnostics;
+            let top=d.host.interfaces.first();
+            let cpu=d.host.cpu_percent.map(f64::from);
+            let cpu_color=if cpu.is_some_and(|v|v>=d.thresholds.cpu_percent){Color::LightRed}else{Color::Cyan};
+            let mem_color=if d.host.memory_percent.is_some_and(|v|v>=d.thresholds.memory_percent){Color::LightRed}else{Color::Cyan};
+            let lines=vec![Line::from(vec![Span::styled(format!(" CPU {}% ",fmt(cpu)),Style::default().fg(cpu_color)),Span::styled(format!("RAM {}%  ",fmt(d.host.memory_percent)),Style::default().fg(mem_color)),Span::styled(top.map_or("Interface unavailable".into(),|n|format!("{} ↓{:.2} ↑{:.2} Mbps",n.name,n.rx_mbps,n.tx_mbps)),Style::default().fg(Color::Green))]),Line::from(format!(" Media players {}   HTTP media {} Mbps   RTP tracks {}   m: details",d.media.players.len(),fmt(d.media.http_media_mbps),d.rtc.tracks.len()))];
+            f.render_widget(Paragraph::new(lines).block(Block::default().borders(Borders::BOTTOM)),rows[1]);
+            if diagnostics_view {
+                diagnostics_panel(f, rows[2], snapshot, graphs);
+            } else if snapshot.sockets.is_empty() {
                 f.render_widget(
                     Paragraph::new("Waiting for WebSocket frame events from the selected page.")
                         .block(
@@ -273,7 +287,7 @@ impl Dashboard {
                         )
                         .style(Style::default().fg(Color::Gray))
                         .wrap(Wrap { trim: true }),
-                    rows[1],
+                    rows[2],
                 );
             } else {
                 let offset = selected / 2 * 2;
@@ -289,7 +303,7 @@ impl Dashboard {
                         Constraint::Ratio(1, sockets.len() as u32);
                         sockets.len()
                     ])
-                    .split(rows[1]);
+                    .split(rows[2]);
                 for (index, socket) in sockets.iter().enumerate() {
                     passive_panel(f, panels[index], socket, index + offset == selected, graphs);
                 }
@@ -300,7 +314,7 @@ impl Dashboard {
                     .iter()
                     .rev()
                     .take(log_height.saturating_sub(2) as usize)
-                    .map(|event| Line::styled(event, Style::default().fg(Color::Magenta)))
+                    .map(|event| Line::styled(event, Style::default().fg(if event.contains("WARNING:") {Color::LightRed} else {Color::Magenta})))
                     .collect::<Vec<_>>();
                 f.render_widget(
                     Paragraph::new(lines).block(
@@ -308,19 +322,19 @@ impl Dashboard {
                             .borders(Borders::ALL)
                             .title(" Recent events "),
                     ),
-                    rows[2],
+                    rows[3],
                 );
             }
             let footer = if help {
-                "q/Ctrl+C detach · p freeze · r reset · Tab/1/2 select · g/l toggle · h help"
+                "q/Ctrl+C detach · p freeze · r reset · Tab select · m media/network · g/l toggle · h help"
             } else {
-                " q Quit   p Pause   r Reset   Tab Select   g Graphs   l Logs   h Help"
+                " q Quit   p Pause   r Reset   Tab Select   m Media/Net   g Graphs   l Logs   h Help"
             };
             f.render_widget(
                 Paragraph::new(footer)
                     .style(Style::default().fg(Color::Cyan))
                     .wrap(Wrap { trim: true }),
-                rows[3],
+                rows[4],
             );
         })?;
         Ok(())
@@ -516,6 +530,191 @@ fn panel(
             .collect::<Vec<_>>();
         f.render_widget(Paragraph::new(Line::from(spans)), chart[2]);
     }
+}
+
+fn diagnostics_panel(
+    f: &mut ratatui::Frame<'_>,
+    area: Rect,
+    snapshot: &PassiveSnapshot,
+    graphs: bool,
+) {
+    let d = &snapshot.diagnostics;
+    let panels =
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area);
+    let host_block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Network & host ");
+    let host_area = host_block.inner(panels[0]);
+    f.render_widget(host_block, panels[0]);
+    let rows = Layout::vertical([
+        Constraint::Length((4 + d.host.interfaces.len().min(6)) as u16),
+        Constraint::Min(0),
+    ])
+    .split(host_area);
+    let mut lines = vec![
+        Line::from(format!(
+            " CPU {}%   memory {}%",
+            fmt(d.host.cpu_percent.map(f64::from)),
+            fmt(d.host.memory_percent)
+        )),
+        Line::from(format!(
+            " Host TCP retransmits/s {}",
+            fmt(d.host.tcp_retransmits_per_s)
+        )),
+        Line::from(" Interface       RX Mbps      TX Mbps    errors"),
+    ];
+    for n in d.host.interfaces.iter().take(6) {
+        lines.push(Line::from(format!(
+            " {:<11} {:>10.2} {:>12.2} {:>7}",
+            n.name, n.rx_mbps, n.tx_mbps, n.errors
+        )));
+    }
+    lines.push(Line::from(" Throughput, all local traffic"));
+    f.render_widget(Paragraph::new(lines), rows[0]);
+    if graphs && rows[1].height >= 6 {
+        let detailed = rows[1].height >= 12;
+        let a = Layout::vertical(vec![
+            Constraint::Ratio(1, if detailed { 4 } else { 2 });
+            if detailed { 4 } else { 2 }
+        ])
+        .split(rows[1]);
+        spark(
+            f,
+            a[0],
+            &d.host.rx_history.iter().copied().collect::<Vec<_>>(),
+            "Busiest interface RX",
+            "Mbps",
+            |_| Color::Green,
+        );
+        spark(
+            f,
+            a[1],
+            &d.host.tx_history.iter().copied().collect::<Vec<_>>(),
+            "Busiest interface TX",
+            "Mbps",
+            |_| Color::Cyan,
+        );
+        if detailed {
+            spark(
+                f,
+                a[2],
+                &d.host.cpu_history.iter().copied().collect::<Vec<_>>(),
+                "CPU",
+                "%",
+                |v| {
+                    if v >= d.thresholds.cpu_percent {
+                        Color::LightRed
+                    } else {
+                        Color::Green
+                    }
+                },
+            );
+            spark(
+                f,
+                a[3],
+                &d.host.memory_history.iter().copied().collect::<Vec<_>>(),
+                "Memory",
+                "%",
+                |v| {
+                    if v >= d.thresholds.memory_percent {
+                        Color::LightRed
+                    } else {
+                        Color::Cyan
+                    }
+                },
+            );
+        }
+    }
+    let mut media = vec![Line::from(format!(
+        " CDP Media {}   HTTP media {} Mbps",
+        if d.media.enabled {
+            "enabled"
+        } else {
+            "unavailable"
+        },
+        fmt(d.media.http_media_mbps)
+    ))];
+    for p in &d.media.players {
+        let color = if p.errors > 0 || p.buffering == Some(true) {
+            Color::LightRed
+        } else if p.buffering == Some(false) {
+            Color::Green
+        } else {
+            Color::Gray
+        };
+        media.push(Line::styled(
+            format!(
+                " Player #{} {} | {} fps | {} kbps",
+                p.number,
+                p.resolution.as_deref().unwrap_or("—"),
+                fmt(p.fps),
+                fmt(p.bitrate_kbps)
+            ),
+            Style::default().fg(color),
+        ));
+        media.push(Line::from(format!(
+            " Buffer {}   errors {}",
+            p.buffering
+                .map_or("unknown", |v| if v { "waiting" } else { "ready" }),
+            p.errors
+        )));
+    }
+    media.push(Line::from(format!(
+        " WebRTC export age {} s",
+        fmt(d.rtc.age_s)
+    )));
+    media.push(Line::from(format!(
+        " RTC RTT {} ms   available ↓{} ↑{} Mbps",
+        fmt(d.rtc.rtt_ms),
+        fmt(d.rtc.available_incoming_mbps),
+        fmt(d.rtc.available_outgoing_mbps)
+    )));
+    if d.rtc.tracks.is_empty() {
+        media.push(Line::from(
+            " RTP metrics unavailable until a matching dump is supplied.",
+        ));
+    }
+    for t in &d.rtc.tracks {
+        let color = if d.rtc.age_s.is_none_or(|v| v > 15.0) {
+            Color::DarkGray
+        } else if t
+            .packet_loss_percent
+            .is_some_and(|v| v >= d.thresholds.loss_percent)
+            || t.jitter_ms.is_some_and(|v| v >= d.thresholds.jitter_ms)
+        {
+            Color::LightRed
+        } else if t.packet_loss_percent.is_some() && t.jitter_ms.is_some() {
+            Color::Green
+        } else {
+            Color::Gray
+        };
+        media.push(Line::styled(
+            format!(
+                " {} {} kbps | loss {}% | jitter {} ms",
+                t.kind,
+                fmt(t.bitrate_kbps),
+                fmt(t.packet_loss_percent),
+                fmt(t.jitter_ms)
+            ),
+            Style::default().fg(color),
+        ));
+        media.push(Line::from(format!(
+            " {} {} fps | drops {} | freezes {} | JB {} ms",
+            t.resolution.as_deref().unwrap_or("—"),
+            fmt(t.fps),
+            fmt(t.dropped_frames),
+            fmt(t.freezes),
+            fmt(t.jitter_buffer_ms)
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(media).wrap(Wrap { trim: true }).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Media diagnostics "),
+        ),
+        panels[1],
+    );
 }
 
 fn passive_panel(

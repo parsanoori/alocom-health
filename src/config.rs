@@ -43,6 +43,20 @@ pub struct Cli {
     /// Exact HTTP(S) page URL to observe when using a browser-level debugger.
     #[arg(long)]
     pub cdp_target: Option<String>,
+    /// Optional exported chrome://webrtc-internals JSON dump, refreshed when replaced.
+    #[arg(long, requires = "cdp_target")]
+    pub rtc_dump: Option<PathBuf>,
+    /// Write timestamped passive diagnostic snapshots as JSONL.
+    #[arg(long)]
+    pub diagnostic_report: Option<PathBuf>,
+    #[arg(long, default_value_t = 85.0)]
+    pub health_cpu_percent: f64,
+    #[arg(long, default_value_t = 90.0)]
+    pub health_memory_percent: f64,
+    #[arg(long, default_value_t = 3.0)]
+    pub health_loss_percent: f64,
+    #[arg(long, default_value_t = 30.0)]
+    pub health_jitter_ms: f64,
 }
 
 #[derive(Deserialize)]
