@@ -1,0 +1,36 @@
+# Copy to config.toml. Credentials are entered invisibly before monitoring.
+# Alternatively replace "${PROMPT:...}" with "${ALOCOM_ROOM_ID}" / "${ALOCOM_JWT}".
+interval = "1s"
+timeout = "3s"
+window = "60s"
+connect_timeout = "10s"
+reconnect_initial = "5s"
+reconnect_max = "2m"
+reconnect_attempts = 5
+max_outstanding = 4
+warn_ms = 100.0
+critical_ms = 300.0
+rotation_bytes = 20000000
+rotation_files = 5
+
+[[endpoints]]
+url = "wss://ka-ov3.alocom.co/socket.io/kavidu/"
+engine_io = true
+# origin = "https://actual-webinar-page-origin.example"
+# namespace = "/" # Explicitly enables namespace connection; omit during webinar.
+[endpoints.query]
+roomId = "${PROMPT:Room ID}"
+# EIO=4 and transport=websocket are added automatically.
+
+[[endpoints]]
+url = "wss://socket.alocom.co/socket.io/alocom/"
+engine_io = true
+# origin = "https://actual-webinar-page-origin.example"
+# namespace = "/"
+# socket_auth = "${ALOCOM_SOCKET_AUTH_JSON}"
+[endpoints.query]
+token = "${PROMPT:Monitoring JWT}"
+# Add only headers actually observed as required, using secret references.
+# [endpoints.headers]
+# Cookie = "${ALOCOM_COOKIE}"
+# Authorization = "${ALOCOM_AUTHORIZATION}"

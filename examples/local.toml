@@ -1,0 +1,12 @@
+interval = "1s"
+timeout = "3s"
+window = "60s"
+reconnect_attempts = 2
+
+[[endpoints]]
+url = "ws://127.0.0.1:9001/socket.io/"
+engine_io = true
+
+[[endpoints]]
+url = "ws://127.0.0.1:9002/socket.io/"
+engine_io = true

@@ -1,0 +1,7 @@
+/target/
+/config.toml
+*.csv
+*.jsonl
+*.log
+.env
+.DS_Store
