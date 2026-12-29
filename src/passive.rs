@@ -3,6 +3,8 @@ use crate::{
         Diagnostics, HealthThresholds, Host, HostSampler, MediaObserver, RtcDump, RtcReader,
     },
     engineio::Opening,
+    live_rtc::{LiveRtc, is_internals},
+    path_metrics::{BrowserTimingObserver, Handshake, Icmp, handshake_worker, icmp_worker},
     ui::{Action, Dashboard},
 };
 use anyhow::{Result, bail};
@@ -467,6 +469,40 @@ async fn attach_page(ws: &mut DebugSocket, target: &Url) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("missing CDP target session"))
 }
 
+async fn attach_internals(ws: &mut DebugSocket) -> Result<String> {
+    let result = command_result(
+        ws,
+        json!({"id":5,"method":"Target.getTargets","params":{"filter":[{"type":"page"}]}}),
+        5,
+    )
+    .await?;
+    let targets = result["targetInfos"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("invalid target list"))?;
+    let mut matches = targets
+        .iter()
+        .filter(|entry| entry["type"] == "page" && entry["url"].as_str().is_some_and(is_internals));
+    let entry = matches
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("open webrtc-internals first"))?;
+    if matches.next().is_some() {
+        bail!("open only one webrtc-internals tab");
+    }
+    let id = entry["targetId"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing internal target ID"))?;
+    let result = command_result(
+        ws,
+        json!({"id":6,"method":"Target.attachToTarget","params":{"targetId":id,"flatten":true}}),
+        6,
+    )
+    .await?;
+    result["sessionId"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("missing internal session"))
+}
+
 pub async fn run(address: &str, stop: CancellationToken) -> Result<()> {
     run_target_mode(address, None, stop, false).await
 }
@@ -475,11 +511,33 @@ pub async fn run_target(address: &str, page: Option<&str>, stop: CancellationTok
     run_target_mode(address, page, stop, false).await
 }
 
-#[derive(Default)]
 pub struct DiagnosticOptions {
     pub rtc_dump: Option<std::path::PathBuf>,
     pub report: Option<std::path::PathBuf>,
     pub thresholds: HealthThresholds,
+    pub webrtc_live: bool,
+    pub rtc_interval: Duration,
+    pub probe_host: Option<String>,
+    pub probe_port: u16,
+    pub probe_interval: Duration,
+    pub icmp_host: Option<String>,
+    pub icmp_interval: Duration,
+}
+impl Default for DiagnosticOptions {
+    fn default() -> Self {
+        Self {
+            rtc_dump: None,
+            report: None,
+            thresholds: HealthThresholds::default(),
+            webrtc_live: false,
+            rtc_interval: Duration::from_secs(5),
+            probe_host: None,
+            probe_port: 443,
+            probe_interval: Duration::from_secs(30),
+            icmp_host: None,
+            icmp_interval: Duration::from_secs(5),
+        }
+    }
 }
 pub async fn run_target_mode(
     address: &str,
@@ -496,7 +554,12 @@ pub async fn run_target_diagnostics(
     tui: bool,
     options: DiagnosticOptions,
 ) -> Result<()> {
-    let diagnostics = tui || options.report.is_some() || options.rtc_dump.is_some();
+    let diagnostics = tui
+        || options.report.is_some()
+        || options.rtc_dump.is_some()
+        || options.webrtc_live
+        || options.probe_host.is_some()
+        || options.icmp_host.is_some();
     let rtc_page = page.unwrap_or("").to_owned();
     let mut report_file = if let Some(path) = &options.report {
         Some(
@@ -555,6 +618,23 @@ pub async fn run_target_diagnostics(
     } else {
         None
     };
+    let mut live = if options.webrtc_live {
+        let page = page
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("live WebRTC sampling requires browser-level CDP"))?;
+        let result = tokio::select! {_ = stop.cancelled()=>return Ok(()), result=attach_internals(&mut ws)=>result};
+        match result {
+            Ok(session) => Some(LiveRtc::new(session, page.as_str(), options.rtc_interval)),
+            Err(_) => {
+                println!(
+                    "Live WebRTC unavailable: open one webrtc-internals tab and restart this monitor."
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut enable = json!({"id":1,"method":"Network.enable"});
     if let Some(session) = &session {
         enable["sessionId"] = json!(session);
@@ -566,6 +646,9 @@ pub async fn run_target_diagnostics(
             media["sessionId"] = json!(session);
         }
         send_command(&mut ws, media).await?;
+    }
+    if let Some(rtc) = &mut live {
+        send_command(&mut ws, rtc.enable()).await?;
     }
     println!(
         "Passive CDP observation. Native RTT unavailable. Existing sockets may be unidentified."
@@ -598,6 +681,25 @@ pub async fn run_target_diagnostics(
     } else {
         None
     };
+    let (handshake_tx, handshake_rx) = watch::channel(Handshake::default());
+    let (icmp_tx, icmp_rx) = watch::channel(Icmp::default());
+    let handshake = options.probe_host.map(|host| {
+        tokio::spawn(handshake_worker(
+            host,
+            options.probe_port,
+            options.probe_interval,
+            stop.clone(),
+            handshake_tx,
+        ))
+    });
+    let icmp = options.icmp_host.map(|host| {
+        tokio::spawn(icmp_worker(
+            host,
+            options.icmp_interval,
+            stop.clone(),
+            icmp_tx,
+        ))
+    });
     let worker = tokio::spawn(observe(
         ws,
         session,
@@ -605,7 +707,14 @@ pub async fn run_target_diagnostics(
         snapshots,
         reset_rx,
         !tui,
-        (host_rx, options.thresholds),
+        Telemetry {
+            host: host_rx,
+            thresholds: options.thresholds,
+            live,
+            live_requested: options.webrtc_live,
+            handshake: handshake_rx,
+            icmp: icmp_rx,
+        },
     ));
 
     let ui_result: Result<()> = async {
@@ -629,7 +738,7 @@ pub async fn run_target_diagnostics(
                 }
             }
             if let Some(ui) = &mut dashboard {
-                let count = reader.borrow().sockets.len();
+                let count = reader.borrow().diagnostics.rtc.tracks.len();
                 match ui.input(count)? {
                     Action::Quit => stop.cancel(),
                     Action::Reset => reset.send_modify(|n| *n += 1),
@@ -648,6 +757,12 @@ pub async fn run_target_diagnostics(
     let result = worker.await?;
     if let Some(sampler) = sampler {
         sampler.await?;
+    }
+    if let Some(handshake) = handshake {
+        handshake.await?;
+    }
+    if let Some(icmp) = icmp {
+        icmp.await?;
     }
     if let Some(file) = &mut report_file {
         use tokio::io::AsyncWriteExt;
@@ -677,6 +792,37 @@ pub async fn run_target_diagnostics(
     result
 }
 
+struct Telemetry {
+    host: watch::Receiver<(Host, RtcDump)>,
+    thresholds: HealthThresholds,
+    live: Option<LiveRtc>,
+    live_requested: bool,
+    handshake: watch::Receiver<Handshake>,
+    icmp: watch::Receiver<Icmp>,
+}
+impl Telemetry {
+    fn snapshot(
+        &mut self,
+        media: &mut MediaObserver,
+        browser: &BrowserTimingObserver,
+    ) -> Diagnostics {
+        let (host, mut rtc) = self.host.borrow().clone();
+        if let Some(live) = &mut self.live {
+            rtc = live.snapshot();
+        } else if self.live_requested {
+            rtc.source = "live: open webrtc-internals, then restart monitor".into();
+        }
+        Diagnostics {
+            host,
+            rtc,
+            media: media.snapshot(),
+            thresholds: self.thresholds.clone(),
+            browser_timing: browser.snapshot(),
+            handshake: self.handshake.borrow().clone(),
+            icmp: self.icmp.borrow().clone(),
+        }
+    }
+}
 async fn observe(
     mut ws: DebugSocket,
     session: Option<String>,
@@ -684,9 +830,9 @@ async fn observe(
     snapshots: watch::Sender<PassiveSnapshot>,
     mut reset: watch::Receiver<u64>,
     console: bool,
-    telemetry: (watch::Receiver<(Host, RtcDump)>, HealthThresholds),
+    mut telemetry: Telemetry,
 ) -> Result<()> {
-    let (host, thresholds) = telemetry;
+    let mut browser_timing = BrowserTimingObserver::default();
     let mut media = MediaObserver::default();
     let mut observer = Observer::new();
     let mut active_alerts = HashSet::new();
@@ -701,8 +847,10 @@ async fn observe(
                 if changed.is_ok() { observer.reset(); observer.event("statistics reset".into(), console); }
             }
             _ = tick.tick() => { let mut snapshot = observer.snapshot();
-                let (system,rtc) = host.borrow().clone();
-                snapshot.diagnostics = Diagnostics {host:system,rtc,media:media.snapshot(),thresholds:thresholds.clone()};
+                if let Some(live)=&mut telemetry.live && let Some(command)=live.command(Instant::now()) && send_command(&mut ws,command).await.is_err() {
+                    observer.event("WebRTC diagnostic read write failed".into(),console);
+                }
+                snapshot.diagnostics = telemetry.snapshot(&mut media,&browser_timing);
                 let alerts = health_alerts(&snapshot);
                 for alert in alerts.difference(&active_alerts) { observer.event(format!("WARNING: {alert}"), console); }
                 for alert in active_alerts.difference(&alerts) { observer.event(format!("No longer flagged: {alert}"), console); }
@@ -731,6 +879,7 @@ async fn observe(
                     observer.event("Selected page debugger detached".into(), console);
                     break Ok(());
                 }
+                if telemetry.live.as_mut().is_some_and(|live|live.handle(&value)){continue;}
                 if session.as_deref() != value["sessionId"].as_str() { continue; }
                 if value["id"] == 4 { media.state.enabled = value.get("error").is_none(); }
                 if value["id"] == 1 {
@@ -739,19 +888,13 @@ async fn observe(
                     observer.event("Network observation enabled".into(), console);
                 }
                 if value["method"] == "Inspector.detached" { break Ok(()); }
-                if let Some(method) = value["method"].as_str() { media.process(method, &value["params"]); observer.process(method, &value["params"], console); }
+                if let Some(method) = value["method"].as_str() { browser_timing.process(method,&value["params"]); media.process(method, &value["params"]); observer.process(method, &value["params"], console); }
             }
         }
     };
     observer.status = "stopped".into();
     let mut snapshot = observer.snapshot();
-    let (system, rtc) = host.borrow().clone();
-    snapshot.diagnostics = Diagnostics {
-        host: system,
-        rtc,
-        media: media.snapshot(),
-        thresholds: thresholds.clone(),
-    };
+    snapshot.diagnostics = telemetry.snapshot(&mut media, &browser_timing);
     snapshots.send_replace(snapshot);
     let _ = timeout(Duration::from_millis(500), ws.close(None)).await;
     result
@@ -801,6 +944,14 @@ fn health_alerts(snapshot: &PassiveSnapshot) -> HashSet<String> {
     }
     if d.rtc.age_s.is_some_and(|age| age <= 15.0) {
         for (i, t) in d.rtc.tracks.iter().enumerate() {
+            if d.rtc.track_age_s(t).is_none_or(|v| v > 15.0) {
+                continue;
+            }
+            if crate::diagnostics::track_health(t, d.rtc.track_age_s(t), &d.thresholds)
+                == crate::diagnostics::PlaybackHealth::Poor
+            {
+                alerts.insert(format!("RTP track #{} playback estimate poor", i + 1));
+            }
             if t.packet_loss_percent
                 .is_some_and(|v| v >= d.thresholds.loss_percent)
             {

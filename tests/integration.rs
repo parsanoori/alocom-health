@@ -271,3 +271,115 @@ async fn passive_browser_debugger_attaches_only_selected_page() {
     .unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn live_rtc_reads_only_verified_internal_context() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!(
+        "ws://{}/devtools/browser/test",
+        listener.local_addr().unwrap()
+    );
+    let stop = CancellationToken::new();
+    let server_stop = stop.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let targets = json!({"targetInfos":[
+            {"targetId":"webinar","type":"page","url":"https://example.invalid/webinar"},
+            {"targetId":"internal","type":"page","url":"chrome://webrtc-internals/"}
+        ]});
+        for (id, method, result) in [
+            (2, "Target.getTargets", targets.clone()),
+            (3, "Target.attachToTarget", json!({"sessionId":"app"})),
+            (5, "Target.getTargets", targets),
+            (6, "Target.attachToTarget", json!({"sessionId":"internal"})),
+            (1, "Network.enable", json!({})),
+            (4, "Media.enable", json!({})),
+            (7, "Runtime.enable", json!({})),
+        ] {
+            let cmd: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(cmd["method"], method);
+            assert_eq!(cmd["id"], id);
+            let mut response = json!({"id":id,"result":result});
+            if let Some(session) = cmd["sessionId"].as_str() {
+                response["sessionId"] = json!(session);
+            }
+            ws.send(Message::Text(response.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let ctx = |session: &str, origin: &str, unique: &str| json!({"sessionId":session,"method":"Runtime.executionContextCreated","params":{"context":{"id":8,"uniqueId":unique,"origin":origin,"auxData":{"isDefault":true}}}});
+        for value in [
+            ctx("app", "https://example.invalid", "wrong"),
+            ctx("internal", "https://example.invalid", "wrong2"),
+            ctx("internal", "chrome://webrtc-internals", "verified"),
+        ] {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let cmd: Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(cmd["method"], "Runtime.evaluate");
+        assert_eq!(cmd["sessionId"], "internal");
+        assert_eq!(cmd["params"]["uniqueContextId"], "verified");
+        assert!(
+            !cmd["params"]["expression"]
+                .as_str()
+                .unwrap()
+                .contains("getStats(")
+        );
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        let data = json!({"PeerConnections":{"1":{"url":"selected","stats":{
+            "track-timestamp":{"statsType":"inbound-rtp","values":[timestamp-1000,timestamp]},
+            "track-kind":{"statsType":"inbound-rtp","values":["audio","audio"]},
+            "track-bytesReceived":{"statsType":"inbound-rtp","values":[0,12500]},
+            "track-packetsReceived":{"statsType":"inbound-rtp","values":[0,100]},
+            "track-packetsLost":{"statsType":"inbound-rtp","values":[0,0]},
+            "track-jitter":{"statsType":"inbound-rtp","values":[0.01,0.01]},
+            "track-concealedSamples":{"statsType":"inbound-rtp","values":[0,0]},
+            "track-totalSamplesReceived":{"statsType":"inbound-rtp","values":[0,48000]}
+        }}}});
+        ws.send(Message::Text(json!({"id":cmd["id"],"sessionId":"internal","result":{"result":{"type":"object","value":data}}}).to_string().into())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        server_stop.cancel();
+        if let Some(Ok(message)) = ws.next().await {
+            assert!(message.is_close());
+        }
+    });
+    let path = std::env::temp_dir().join(format!("wsping-test-{}.jsonl", rand::random::<u64>()));
+    let options = wsping::passive::DiagnosticOptions {
+        webrtc_live: true,
+        report: Some(path.clone()),
+        ..Default::default()
+    };
+    tokio::time::timeout(
+        Duration::from_secs(7),
+        wsping::passive::run_target_diagnostics(
+            &address,
+            Some("https://example.invalid/webinar"),
+            stop,
+            false,
+            options,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.await.unwrap();
+    let contents = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let rows: Vec<Value> = contents
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row["snapshot"]["diagnostics"]["rtc"]["tracks"][0]["bitrate_kbps"] == 100.0)
+    );
+    assert!(!contents.contains("https://example.invalid/webinar"));
+}

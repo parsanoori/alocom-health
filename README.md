@@ -1,44 +1,269 @@
-# wsping
+# wsping · Webinar playback and network monitor
 
-A macOS WebSocket transport diagnostic CLI for Alocom and other WebSocket endpoints. It measures RFC 6455 Ping/Pong RTT on each persistent connection, independently of Engine.IO v4 heartbeats. It offers a terminal dashboard, a script-friendly console, CSV/JSONL event logs, and an optional passive Chrome DevTools Protocol observer.
+A macOS diagnostic CLI focused on **voice and video playback quality**. The
+dashboard puts incoming WebRTC media first, then TLS connection setup, TCP
+connection setup, and ICMP echo. Network throughput, host utilization and
+WebSocket signaling stay visible underneath. It uses browser-exposed WebRTC and
+media diagnostics, operating-system counters, and optional low-rate path probes.
+An independent active WebSocket mode is available for transport-specific RTT.
 
-## Safety during a live webinar
+## 1. Recommended during a live webinar
 
-**An additional authenticated connection can have server-side effects.** The application may enforce a single session per JWT, user, or room, revoke the older session, allocate resources, trigger presence or middleware side effects, or enforce a limit at the CDN or origin. The observed protocol does not establish Alocom's session policy. Verify with the service owner before using a live webinar JWT. Prefer a dedicated, least-privilege monitoring or viewer credential with independent session eligibility. If that is unavailable, use the Chrome DevTools Network panel on the existing browser connection.
+Use the existing signed-in browser session. No additional authenticated webinar
+connection is needed. Keep the webinar open, and open
+`brave://webrtc-internals` (Chrome: `chrome://webrtc-internals`) in a separate tab.
+Do not enable any recording controls on that page.
 
-By default, the example config opens transport connections, answers mandatory Engine.IO and native WebSocket heartbeats, and sends native Ping controls. It never sends Socket.IO room registration, chat, or administrative events. A transport handshake itself may still be meaningful to the service, including the roomId query parameter. The tool never accesses browser credentials or browser connections automatically.
+In a separate browser tab, enable the local debugger at
+`brave://inspect/#remote-debugging` (Chrome: `chrome://inspect/#remote-debugging`).
+This existing-session feature is available on Chrome 144+ and compatible Brave
+versions. Do not restart the live browser. When the browser requests debugger
+authorization, approve the selected local monitoring client.
 
-- One connection per configured endpoint, up to four endpoints.
-- One probe per second, three-second deadline, at most four outstanding probes by default. No measurement bursts after scheduler stalls.
-- Reconnect attempts are finite (five after the initial attempt), with five-second initial exponential backoff, up to 25% positive jitter and a two-minute cap. HTTP 4xx, certificate/handshake verification failures, namespace rejection, malformed opening, and policy/protocol close codes stop retries.
-- TLS verifies the certificate chain and hostname with rustls and bundled WebPKI roots. There is no insecure TLS switch. Plaintext ws:// is limited to loopback test servers.
-- No production endpoint is contacted by the automated tests or local examples.
+Build and run:
 
-Start with the passive option if the production credential cannot be safely duplicated. Never reload or close an active webinar tab for the sake of diagnostics.
+```zsh
+cargo build --release --locked
+read -r 'WEBINAR_URL?Exact existing page URL: '
+./target/release/wsping \
+  --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
+  --cdp-target "$WEBINAR_URL" \
+  --webrtc-live --rtc-interval 5s \
+  --tui --diagnostic-report "diagnostics-$(date +%Y%m%d-%H%M%S).jsonl"
+```
 
-## Install on macOS
+The target URL is supplied by the operator at runtime. The debugger file is
+explicitly selected, and the monitor attaches only to the unique matching page
+and (when requested) the one browser-owned WebRTC diagnostics page. The URL is
+not printed in reports. On Chrome the equivalent debugger file is
+`$HOME/Library/Application Support/Google/Chrome/DevToolsActivePort`.
 
-Rust 1.90 or newer is required. Install Xcode command line tools if they are missing, and install stable Rust through [rustup](https://rustup.rs/).
+If your browser only provides an explicit page CDP WebSocket endpoint, use
+`--cdp ws://127.0.0.1:PORT/devtools/page/ID --tui`. Browser-level
+`--cdp-target` selection is required for live WebRTC diagnostics.
+
+## 2. Read the dashboard
+
+The default view stays on one screen, prioritizing:
+
+1. **Voice and video playback.** Separate inbound audio/video RTP tracks, local
+   estimated health, bitrate, packet loss, jitter, jitter-buffer delay, audio
+   concealment and interruptions, video frame rate, frame drops and freezes.
+   Browser player buffering, errors and resolution appear when CDP provides them.
+2. **TLS handshake.** Browser-observed setup time and, if enabled, separately
+   measured verified TLS probes.
+3. **TCP setup.** Browser-estimated TCP setup and optional direct TCP connection
+   duration.
+4. **ICMP echo.** Optional low-rate echo RTT to a specified host.
+5. **Supporting information.** Host interface throughput, CPU, RAM, aggregate
+   TCP retransmissions, signaling heartbeat timing and frame errors.
+
+A TLS warning or ICMP spike by itself does not establish impaired playback.
+Correlate it with actual audio/video interval metrics and the observed timestamps.
+
+Use a terminal around 140 columns by 40 rows for the most detailed layout. The
+interface compresses panels at smaller terminal sizes.
+
+| Key | Action |
+| --- | --- |
+| q / Ctrl+C | Detach the debugger, stop owned probes, flush reports |
+| p | Pause rendering while measurements continue |
+| r | Reset WebSocket counters |
+| Tab / 1 / 2 | Select a media track |
+| m | Expand the selected track's detailed interval table on the same screen |
+| g | Toggle graphs |
+| l | Toggle recent events |
+| h | Show shortcut help |
+
+### Playback rating
+
+Alocom publicly describes a connection-status feature, but its exact thresholds,
+input metrics and averaging algorithm were not established. wsping's English
+labels are a separate, documented **playback estimate**, based on the most
+recent valid browser-measured interval.
+
+| Status | Meaning |
+| --- | --- |
+| Good | Fresh interval, measured RTP reception, loss/jitter below warning thresholds, and available playback evidence (audio concealment or video freeze metric). |
+| Fair | Loss, jitter or audio concealment above a warning threshold, dropped video frames, or average jitter-buffer delay at least 100 ms. |
+| Poor | Loss or concealment at least the configured loss threshold, jitter at least the configured jitter threshold, an observed audio interruption or video freeze, average jitter-buffer delay at least 200 ms, or browser-reported buffering. |
+| Unknown | No matching track, missing measurements, zero observed reception, or stale telemetry without sufficient evidence of quality. |
+
+Default poor thresholds are 3% loss/concealment and 30 ms jitter; warning levels
+are half the loss threshold and two-thirds of the jitter threshold. Set
+`--health-loss-percent` and `--health-jitter-ms` to adjust these heuristics. Host
+CPU and memory warnings use `--health-cpu-percent` (85%) and
+`--health-memory-percent` (90%). An aggregate estimate reflects the worst
+observed track; an unknown track is never silently marked good. A sample older
+than 15 seconds is treated as stale. These operational thresholds are not a MOS
+score or a reproduction of Alocom's private calculation.
+
+Public feature reference: [Alocom connection-status feature announcement](https://t.me/s/alocom_ir?before=44).
+Technical reference: [W3C WebRTC statistics](https://www.w3.org/TR/webrtc-stats/).
+
+## 3. Detailed WebRTC interval measurements
+
+The live observer attaches to the **already open browser-owned diagnostics
+page**, not to a production application's JavaScript execution context. It
+reads only the numeric/allowlisted statistics already collected by that page
+for the exact selected webinar. The command is bound to a verified unique
+internal-page context, so a navigation invalidates the binding. There is one
+read outstanding, a default five-second monitor read interval, bounded data
+collection, and no direct call to an application's getStats method. If the
+browser does not expose the required diagnostic data, the panel reports
+unavailable; no fallback executes code in the webinar.
+
+The detailed view retains up to 60 valid latest consecutive browser intervals.
+The browser sample timestamp determines interval duration (which can vary);
+the monitor's polling period is not substituted for source timing.
+
+| Measurement | Interval calculation / interpretation |
+| --- | --- |
+| RTP inbound bitrate | Change in bytes received × 8 / elapsed browser sample time. |
+| RTP loss | Change in packets lost / change in packets received plus lost. Counter decreases or missing pairs are unavailable. |
+| RTP jitter | Browser's reported jitter converted from seconds to milliseconds. |
+| Discarded packets | Change in jitter-buffer packet discard count. |
+| Jitter-buffer delay | Change in cumulative delay / change in emitted samples or frames. Target delay uses the target-delay counter if provided. |
+| Audio concealment | Change in concealed samples / change in total samples received. Concealment events and interruptions use their own counter deltas. |
+| Audio interruption | Interval interruption count and total interruption duration. Silence alone is not evidence of a network failure. |
+| Video FPS | Rendered/decoded frame counter deltas per actual interval when present; instantaneous reported FPS is shown otherwise. |
+| Video drops/freezes | Interval deltas of frames dropped, freeze count, and total freeze duration. |
+| Decode time | Change in total decode time / change in decoded frames. |
+| Feedback | Interval NACK and PLI count changes in the detailed JSONL report. |
+| ICE path | Current candidate-pair RTT and bandwidth estimates only for a unique selected (or uniquely nominated successful) pair. |
+| Freshness | Browser sample timestamp, last-packet age where available, and telemetry age. |
+
+Counter resets, missing properties and incompatible series timelines are
+suppressed rather than interpreted as healthy zeroes. For legacy exported
+series with no per-point timestamps, the parser requires corresponding series
+lengths and matching end times where provided. Browser-bundled implementation
+details may change; an unsupported WebRTC internal data format displays unknown.
+
+### File-based alternative
+
+If live reading is unavailable, open the browser's WebRTC internals page and
+use **Download the PeerConnection updates and stats data**. Choose the plain
+JSON/text export rather than compressed output. Keep it private; raw dumps can
+contain IP addresses, URLs, ICE details and session metadata. Supply the path:
+
+```sh
+wsping --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
+  --cdp-target 'https://example.org/webinar' --rtc-dump /path/to/webrtc_internals_dump.txt --tui
+```
+
+Replace the file with a newer browser export to refresh it. An export is not a
+live subscription. Age uses actual browser sample times when available, with
+file modification age as a fallback for older exports. No raw dump contents are
+written to the monitor report.
+
+### Hazards of WebRTC checks
+
+- Opening WebRTC internals enables Chromium's own periodic stats gathering and
+  graphs for its peer connections. This consumes browser/renderer CPU, memory,
+  and scheduling time. On a device already under load, even local stats
+  collection and graph rendering may aggravate decode or playback stalls.
+- Live monitor reads only previously collected stats, but translating and
+  transferring them over the local debugger also costs CPU. The 5-second
+  default is conservative; increase to 10–15 seconds if host CPU or playback
+  degrades, or omit `--webrtc-live` and close the diagnostics tab. The supported
+  read interval is 3–60 seconds. Faster monitor reads do not improve the
+  browser's underlying collection cadence.
+- Do not turn on audio debug recordings, packet/event recordings or data-channel
+  recording during a live production event. They can add I/O and memory
+  pressure and expose sensitive media or network metadata.
+- Do not create test peer connections, invoke ICE restart, change the sender's
+  codec/bitrate, manipulate tracks, force retransmissions, throttle network
+  conditions or run a speed test. These can compete for bandwidth, negotiate
+  new connections, alter media delivery or interrupt playback. This monitor
+  performs none of those operations.
+- Browser debugger access is powerful. Enable it only locally and explicitly;
+  keep the port private and disable remote debugging when finished. The live
+  reader has a fixed allowlist and only evaluates a read-only expression in the
+  browser's internal WebRTC diagnostics page, with no application injection.
+- Existing media may be HLS or another delivery mechanism. CDP Media properties
+  can provide player buffering/resolution/bitrate information, but RTP metrics
+  are unavailable if no matching WebRTC receiver exists. HTTP media throughput
+  only counts requests CDP classifies as Media; some HLS implementations use
+  Fetch/XHR and are not identified by that classifier.
+
+References: [Chromium WebRTC internals data series](https://github.com/chromium/chromium/blob/main/content/browser/webrtc/resources/data_series.js),
+[Chromium diagnostics export](https://github.com/chromium/chromium/blob/main/content/browser/webrtc/resources/dump_creator.js),
+[CDP Media](https://chromedevtools.github.io/devtools-protocol/tot/Media/).
+
+## 4. TLS, TCP and ICMP checks
+
+### Passive browser observations
+
+Fresh HTTP/1.x or HTTP/2 connections expose CDP resource timing. TLS is
+`sslEnd - sslStart` and the browser's pre-TLS connection setup portion is
+`sslStart - connectStart`. For plain HTTP, setup uses the connection interval.
+The browser timing can include proxy/socket setup, rather than an isolated
+SYN/SYN-ACK exchange. Reused connections, service-worker/cache responses and
+HTTP/3/QUIC are excluded. A reused connection does not have a new TLS sample.
+Measurements refer to the latest observed host and do not imply a media or
+origin connection was established. Old handshakes established before debugger
+attachment are unavailable.
+
+### Optional active path measurements
+
+To see regular handshake and ICMP samples, explicitly select the probe targets.
+For example:
+
+```zsh
+read -r 'WEBINAR_URL?Exact existing page URL: '
+read -r 'PROBE_HOST?Approved TLS/TCP test hostname: '
+read -r 'ICMP_HOST?Approved ICMP test hostname/IP: '
+./target/release/wsping \
+  --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
+  --cdp-target "$WEBINAR_URL" --webrtc-live --tui \
+  --probe-host "$PROBE_HOST" --probe-port 443 --probe-interval 30s \
+  --icmp-host "$ICMP_HOST" --icmp-interval 5s
+```
+
+The TCP/TLS probe opens one direct TCP connection, verifies the TLS certificate
+and hostname with rustls/WebPKI roots, and drops the connection immediately
+after handshake. TLS resumption is disabled to observe a full verified
+handshake. No HTTP request, cookies, JWT, WebSocket or application messages are
+sent; DNS, TCP and TLS timing are recorded independently. The probe is still an
+additional connection to that network destination and server. The default is
+one every 30 seconds, with a minimum 15-second interval and bounded timeouts.
+Use only a service owner-approved host. Omit `--probe-host` to keep that
+measurement passive.
+
+ICMP sends one operating-system echo request every five seconds (minimum
+five seconds) and waits for it independently. Lack of an echo reply can reflect
+filtering, rate limiting or a local permission failure. ICMP RTT does not
+measure WebRTC RTT or a specific TLS/CDN/origin path. Omit `--icmp-host` to keep
+all network monitoring passive. ICMP and handshake probes have independent
+intervals, and no catch-up bursts are sent.
+
+Host interface counters measure throughput of all traffic on each interface, not
+available capacity or webinar-only traffic. VPN and physical interface counters
+can overlap. Host TCP retransmit rates are macOS-wide, where OS permission
+allows; they cannot establish RTP packet loss. The optional JSONL report aligns
+these observations, not causal conclusions.
+
+[CDP ResourceTiming fields](https://chromedevtools.github.io/devtools-protocol/tot/Network/#type-ResourceTiming).
+
+## 5. Install on macOS
+
+Requires Rust 1.90 or newer and the Xcode command line tools.
 
 ```sh
 xcode-select --install
-# Install Rust if needed, following the rustup installer prompts.
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 rustup update stable
-rustc --version
 cargo build --release --locked
-```
-
-AWS-LC is built as part of the rustls dependencies; if its build requests CMake, install it via Homebrew (`brew install cmake`). Run the release binary directly or install it into your Cargo bin directory.
-
-```sh
 ./target/release/wsping --help
-cargo install --path . --locked
-wsping --help
 ```
 
-Apple Silicon uses `aarch64-apple-darwin`; Intel uses `x86_64-apple-darwin`. A native installation of stable Rust on either machine will choose the correct target. Check `uname -m` and `rustc -vV`. To build a separate native binary for each architecture with the appropriate Xcode SDK and native build tools:
+If the AWS-LC build requests CMake, install it with `brew install cmake`.
+Optional installation into Cargo's bin directory: `cargo install --path . --locked`.
+
+Apple Silicon uses `aarch64-apple-darwin`, Intel uses `x86_64-apple-darwin`.
+Native builds are recommended. Use `uname -m` and `rustc -vV` to verify.
+For explicit targets:
 
 ```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -46,172 +271,99 @@ cargo build --release --locked --target aarch64-apple-darwin
 cargo build --release --locked --target x86_64-apple-darwin
 ```
 
-The ordinary release binary is `target/release/wsping`; explicit target builds appear in `target/<target>/release/wsping`. Native architecture builds are recommended, especially for the cryptographic dependency. Apple Silicon was used for the local verification; Intel requires verification on corresponding hardware.
+The default release binary is `target/release/wsping`. Explicit target binaries
+are under `target/<target>/release/wsping`. Apple Silicon is verified locally;
+Intel builds require verification on Intel hardware.
 
-## Configure
+## 6. Advanced active WebSocket mode
+
+The separately configured active monitor measures RFC 6455 control-frame
+Ping/Pong RTT on persistent connections; this is useful for signaling transport
+troubleshooting. It is distinct from playback health.
+
+**Additional authenticated connections can affect the original session.**
+Alocom's duplicate-session policy was not established. A production token or
+room parameter may trigger presence, middleware or session replacement. Use
+an independently authorized, least-privilege monitoring credential and verify
+the server's session policy first. The supplied config defaults to
+transport-only, with no namespace CONNECT, room registration, chat or
+administrator events.
 
 ```sh
 cp config.example.toml config.toml
-wsping --config config.toml --transport-only --count 30
-```
-
-The supplied configuration contains both observed paths, with the Engine.IO query keys added automatically. The only credential values are references. The default example asks for the room ID and monitoring JWT in hidden terminal prompts. Do not put real authenticated URLs on the command line, in a shell history, or in a configuration file.
-
-To use environment references, replace the two prompt values with `${ALOCOM_ROOM_ID}` and `${ALOCOM_JWT}`. Supply environment variables from an approved secret manager or a shell's hidden read. For zsh:
-
-```zsh
-read -rs 'ALOCOM_ROOM_ID?Room ID: '; echo
-read -rs 'ALOCOM_JWT?Monitoring JWT: '; echo
-export ALOCOM_ROOM_ID ALOCOM_JWT
 wsping --config config.toml --tui --transport-only
-unset ALOCOM_ROOM_ID ALOCOM_JWT
+wsping --config config.toml --interval 1s --timeout 3s --window 60s --count 30
+wsping --config config.toml --duration 30m --csv results.csv --jsonl results.jsonl --no-color
 ```
 
-Environment secrets remain in the process environment and can be accessible to sufficiently privileged processes. Hidden prompts avoid that exposure. The application uses secret strings for resolved URLs, header values, and namespace auth. Secrets necessarily pass through networking and JSON buffers transiently. No application payload, session ID, complete URL, raw network error, or close reason text is logged. Errors in TOML syntax deliberately omit source snippets. Keep the base URL path free of credentials.
+Defaults: one probe per second, three-second deadline, 60-second window, four
+outstanding probes, at most four endpoints, five bounded reconnect attempts
+with exponential backoff and jitter. TLS verification is enforced. Plaintext
+WebSocket connections are restricted to loopback.
 
-An example for a generic Engine.IO service requiring an Origin and credentials:
+Each native Ping carries a random connection nonce plus sequence. Pongs are
+correlated independently of Engine.IO text heartbeats. Missing and late Pongs,
+unmatched responses and canceled probes are separated. WebSocket timeouts are
+not IP packet-loss measurements. Histogram percentiles use three significant
+digits, mean/stddev use actual samples, and jitter is a smoothed variation of
+consecutive successful RTTs. Engine.IO v4 server text Ping `2` is answered
+with `3`; optional namespace CONNECT requires explicit configuration. Incoming
+application contents are discarded.
 
-```toml
-[[endpoints]]
-url = "wss://socket.example.org/custom/socket.io/"
-engine_io = true
-origin = "https://webinar.example.org"
-# namespace = "/"
-# socket_auth = "${SOCKET_AUTH_JSON}"
-[endpoints.query]
-token = "${JWT}"
-[endpoints.headers]
-Cookie = "${COOKIE_HEADER}"
-Authorization = "${AUTHORIZATION_HEADER}"
-X-Custom-Header = "${CUSTOM_HEADER}"
-```
+### Credentials and configuration
 
-Each query value (except fixed EIO and transport) and each custom header value must be an entire environment reference or hidden prompt. The value is URL-encoded exactly once. Authorization should contain the complete header value, such as a Bearer prefix followed by the credential. Cookie contains the complete Cookie header value. Header names that control the WebSocket handshake are reserved. The Origin setting takes a bare HTTP(S) origin. For plain RFC 6455 services, omit `engine_io`.
+The example TOML contains two generic Alocom endpoint paths and secret
+references. Supply actual query values via hidden prompts
+(`${PROMPT:Monitoring JWT}`) or entire environment references
+(`${ALOCOM_JWT}`). Query values and custom HTTP headers cannot be literal
+secrets. Optional `origin` is a bare HTTP(S) origin, Origin, Cookie,
+Authorization and custom headers should be included only if demonstrated.
+Namespace and `socket_auth` are opt-in, and auth JSON is processed only for an
+explicit namespace. Never place authenticated URLs or JWTs in shell arguments
+or configuration files.
 
-Namespace connection requires explicitly setting `namespace` to `"/"` or a custom Socket.IO namespace. Only then is `socket_auth` processed as a JSON object. An Engine.IO transport path is distinct from the namespace. `--transport-only` overrides configured namespace connection and skips namespace auth prompts. A namespace CONNECT can trigger application middleware and side effects, even without emitting any room events.
+To identify requirements, inspect the existing browser Network/Socket
+handshake in DevTools rather than reload a live page. Inspect the path,
+parameter names, Origin, Cookie and Authorization names and relevant CONNECT
+packet shape without recording credential values. An old handshake may not be
+visible. Do not send application events or assume an authentication method.
 
-### Identify the authentication requirements in Chrome
+Active CSV/JSONL logs contain timestamp, endpoint ordinal/host, event, probe
+sequence, RTT, safe diagnostics and final summary. Rotation is configurable;
+existing log files are protected from overwrites. Passing a directory creates
+timestamped active logs. Passive `--diagnostic-report` writes UTC-aligned JSONL
+snapshots, including WebRTC interval details, browser player and path/host
+metrics. It creates a new file and never prints raw app messages, raw peer
+configuration or complete authenticated URLs.
 
-1. Open DevTools on the existing webinar tab and select Network, then WS. Do not reload the page. If an existing request is shown, select it.
-2. Inspect Headers for the exact WebSocket path, parameter names, Origin, Cookie names, Authorization header and whether any custom headers are present. Keep credential values private. The browser may have no explicit Authorization header.
-3. Inspect Messages for the Engine.IO opening (packet 0), server heartbeat (2), client heartbeat (3) and any namespace CONNECT (40 or 40/namespace,). An auth JSON object may appear on CONNECT.
-4. Do not send any message from DevTools. If the initial handshake was before DevTools started recording, its details may be unavailable. Wait for a natural reconnect or inspect a separate, approved test session after the event.
-5. Include only demonstrated requirements in the config. Do not infer that the roomId implies registration, or that a token implies a namespace or administrator role.
+## 7. Diagnostic interpretation
 
-## Usage
+A CDN or reverse proxy can terminate TLS and WebSockets or forward native Pings
+to an upstream server. The Pong measures the path to its actual responder.
+ICMP, TLS, TCP, ICE/RTCP RTT, native WebSocket RTT and Engine.IO heartbeat
+timing measure different paths or processing stages. A fast ICMP response
+cannot guarantee responsive media. WebRTC media can use UDP directly, TURN,
+or another path, and the signaling connection can be healthy during media
+impairment. Local scheduling, CPU load, decoder contention, packet loss,
+jitter buffer and congestion control may contribute. Attribution to CDN,
+origin or a particular segment requires independent evidence.
 
-```sh
-wsping --config config.toml
-wsping --config config.toml --tui
-wsping --config config.toml --interval 1s --timeout 3s --window 60s
-wsping --config config.toml --count 100 --no-color
-wsping --config config.toml --duration 30m --transport-only
-wsping --config config.toml --csv results.csv --jsonl results.jsonl
-wsping --config config.toml --jsonl . --no-color
-```
+References: [Engine.IO v4](https://github.com/socketio/engine.io-protocol),
+[Socket.IO protocol](https://github.com/socketio/socket.io-protocol),
+[RFC 6455](https://www.rfc-editor.org/rfc/rfc6455).
 
-Count limits attempted probes per endpoint across reconnects. An endpoint stops when the probe budget is exhausted and outstanding deadlines have resolved. A terminal shutdown or permanent error may finish with fewer probes. Duration is a whole-program deadline. CLI options override TOML interval/timeout/window.
+## 8. Local development and verification
 
-Configuration bounds are 250 ms–1 hour for interval, 250 ms–60 seconds for probe timeout, 1 second–1 hour for rolling window, 1–60 seconds per connection stage, 2 seconds–1 hour for reconnect delays, 0–20 reconnect attempts, 1–16 outstanding probes, 1–4 endpoints, and 1–100 rotated backups. Thresholds must be finite positive values with critical greater than warning; rotation size must be at least 1024 bytes. Conservative defaults are appropriate for normal monitoring. Avoid raising probe rates or connection counts during a live webinar.
-
-### Dashboard
-
-Use a wide terminal (at least 110 columns and 30 rows for two fully visible panels, preferably 140×42) or a narrow, tall window for stacked panels. The graph panels adapt to available space. Each RTT sample is colored using the configured thresholds. Distribution bins are in milliseconds, with counts; the sparkline peak label is the displayed scale. P95 and P99 are rolling measurements. The logs highlight connection events, timeouts and latency spikes.
-
-| Key | Action |
-| --- | --- |
-| q / Ctrl+C | Close owned connections and flush logs |
-| p | Freeze snapshots and event view while sampling continues |
-| r | Reset rolling and cumulative probe/traffic statistics |
-| Tab / 1 / 2 | Select an endpoint |
-| g | Toggle graphs |
-| l | Toggle event logs |
-| h | Show shortcut help |
-
-The dashboard restores the normal terminal on normal exit, errors, Ctrl+C or Rust panic. An uncatchable SIGKILL or power loss cannot run cleanup.
-
-### Logs and final report
-
-CSV and JSONL use the same flat event schema. Every row includes UTC and local ISO 8601 timestamps at millisecond resolution, endpoint host and ordinal, event kind, optional sequence and RTT, running jitter and average for successful probes, heartbeat interval/deviation for heartbeat events, close code for close events, connection phase durations at upgrade, and a safe fixed event description. Application messages and control payloads are excluded. Use unique output paths; existing files are protected against truncation. Pass an existing directory for timestamped UTC filenames. Rotation keeps the active file plus the configured number of numbered backups, and each CSV segment has its own header.
-
-On normal termination, a detailed JSON summary is printed and written alongside each log to `<log>.summary.json`. Counters and phases are per endpoint. The event queue is bounded so slow disk or terminal output does not slow measurements; the final summary contains the count of dropped events. If a disk error interrupts logging, the program shuts down its connections.
-
-## Measurement definitions
-
-- Native RTT measures time using the monotonic clock immediately before sending a unique 16-byte Ping through receipt of the matching Pong. A random connection nonce plus sequence prevents cross-connection matching. The receiver remains active between probes. Multiple outstanding probes may complete in any order. Sending and flushing are bounded to 500 ms to avoid hanging the connection on a blocked write.
-- Timely Pong counts only matching responses received before the timeout. Late Pongs match retained expired probe IDs (up to 1024 IDs, five minutes); a late response never turns a timeout into a successful sample. Duplicate or unrelated Pongs count as unmatched. Probes still outstanding during a disconnect/shutdown are canceled, not counted as timeouts. Ping count represents attempted probes. Timeout percentage uses completed probes (timely Pongs plus timeouts); it is not an IP packet-loss estimate because WebSocket uses reliable TCP.
-- Min/max/mean use actual RTTs, standard deviation is population standard deviation (Welford), percentiles are HDR histogram estimates with three significant digits and microsecond resolution, median equals P50. Variation is the absolute difference between consecutive successful RTTs in receipt order. Smoothed jitter is an EWMA beginning at zero, updated with (variation − previous jitter)/16. This is transport RTT variation, not RTP media jitter.
-- Rolling probe observations expire by observation arrival time, independently of the cumulative histogram. Cumulative statistics span reconnects until reset. RTT plots include successful samples in receipt order; missing measurements are counted separately. Traffic and unmatched Pong counts use whole-second rolling buckets. Traffic counts payload bytes and WebSocket messages/control frames handled by the client, excluding TCP/TLS framing and HTTP upgrade traffic. Incoming and outgoing rates are rolling and cumulative since reset; the auto-queued RFC Pong is counted as outgoing after flush.
-- Current freshness is available as age since the most recent message and timely Pong. Uptime spans the current upgraded connection; last connection uptime is recorded on disconnect. Monitoring duration spans the run. Reconnect count is the number of subsequent connection attempts. Close code is the latest observed server code, if available.
-- Engine.IO v4 server Ping text `2` is answered with `3`. The opening parser reads sid, upgrades, pingInterval and pingTimeout. The first heartbeat establishes a baseline; later intervals and their signed difference from pingInterval are tracked. Failure to receive a Ping within pingInterval + pingTimeout triggers a disconnect. Native Pong samples and Engine.IO heartbeat intervals are independent. Socket.IO binary/text application data are accounted for as traffic and discarded. The monitor does not implement application events, acknowledgements, or binary attachment reconstruction.
-- DNS resolution measures the system lookup, which may use caches; TCP includes address selection and connection; TLS includes the verified handshake; upgrade is the HTTP WebSocket handshake after TLS. These measure different phases of the latest successful connection and are not summed into RTT. For loopback plaintext, TLS is null.
-
-## Passive Chrome mode
-
-CDP Network events can observe existing browser WebSocket activity on a page target without creating a new authenticated application connection. The observer only enables the Network domain and reads events; it does not evaluate JavaScript, send application data, change network settings, or attach to other targets automatically. It reports frame counts, payload byte counts, closure/error events, and possible Engine.IO heartbeat arrival intervals when an inbound text packet is exactly 2. It discards contents and never prints authenticated URLs.
-
-If Chrome already provides an explicitly enabled loopback debugging interface, obtain the page target URL from its local target list. This step reads metadata only:
-
-```sh
-curl --noproxy '*' http://127.0.0.1:9222/json/list
-# Copy that page target's webSocketDebuggerUrl only.
-wsping --cdp 'ws://127.0.0.1:9222/devtools/page/TARGET_ID' --duration 10m
-```
-
-The tool accepts an explicit numeric loopback IP and a page or browser debugger URL. Keep the debugging interface local.
-
-Newer Chromium-based browsers (Chrome 144+ and compatible Brave versions) can start an authorized debugger without restarting the running session. Open `brave://inspect/#remote-debugging` (or `chrome://inspect/#remote-debugging`) in a separate tab, explicitly enable remote debugging, and approve the browser's debugger connection prompt when the monitor connects. The browser-level socket is recorded in the profile's `DevToolsActivePort` file; this newer authorization mode may not expose HTTP target-list endpoints.
-
-```sh
-wsping --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
-  --cdp-target 'https://example.org/webinar' --tui --duration 10m
-```
-
-Alternatively use `--cdp ws://127.0.0.1:PORT/devtools/browser/ID --cdp-target https://example.org/page`. Pass the exact existing page URL without query parameters or credentials. The client reads only the explicitly supplied debugger endpoint file, discovers page metadata to select one unique matching page, attaches only to that page, and enables its Network domain. It never accesses browser storage or runs JavaScript. The authorization prompt can take up to 90 seconds during connection setup. Disable the debugger again when finished. [Chrome existing-session debugging documentation](https://developer.chrome.com/docs/devtools/agents/get-started/configuration/).
-
- CDP has broad browser permissions, so treat access to the debugging port as sensitive. The target list itself can contain private page URLs; avoid recording it. Use `--tui` for the passive dashboard, or omit it for periodic console summaries. Passive mode uses independent browser-derived counters and charts; native RTT, loss and connection phase timings are unavailable. The dashboard supports the same pause, reset, selection, graph/log toggle, resize and quit controls. Unknown pre-existing sockets receive stable local ordinal labels, and hostnames are shown only when creation metadata is observed. Browser-observed text packet 2→3 turnaround is local heartbeat response timing, separate from network RTT. An expected heartbeat interval is shown only when the opening handshake is actually observed. Passive output does not include payload contents or authenticated URLs.
-
-Chrome 136 and later generally require a non-default user data directory when starting Chrome with remote-debugging switches. If your live browser does not already expose a permitted local debugger, a separate debug-enabled profile or different setup would be required. Do not restart or move the production browser to enable this during the webinar. Use its built-in DevTools Network view instead. CDP does not guarantee replay of events from before attachment, and pre-existing sockets may lack creation metadata; they are shown as unknown sockets when subsequent frames appear. Worker targets and other pages are outside the selected target's scope.
-
-Chrome's CDP event schema has WebSocket opcodes, but visibility of RFC 6455 Ping/Pong controls is implementation-dependent and browser instrumentation may omit them. Native WebSocket RTT is unavailable in this passive mode because it cannot send a correlated Ping or guarantee observation of both control frames. CDP timestamps are Chrome monotonic event timestamps; collection and event delivery may introduce delay. The mode does not estimate application response latency without a known request/response correlation.
-
-References: [CDP Network events](https://chromedevtools.github.io/devtools-protocol/tot/Network/), [Chrome remote debugging changes](https://developer.chrome.com/blog/remote-debugging-port).
-
-## Interpreting Alocom and ArvanCloud measurements
-
-| Observation | What it can establish |
-| --- | --- |
-| Stable ICMP around 2 ms | The ICMP responder's path is responsive. The HTTP or WebSocket session may traverse different routing/processing. |
-| High DNS/TCP/TLS/upgrade duration | A connection-establishment phase is slow; DNS caching, address selection or server/proxy processing may contribute. |
-| High native WebSocket RTT | Round trip to the actual Pong responder is slow, including client scheduling, write buffers, TCP retransmissions and responder processing. |
-| Low native RTT with irregular Engine.IO heartbeat | The Pong responder is responsive, while the Engine.IO timer may be affected by network variation, intermediary buffering or server event-loop stalls. Confirmation requires correlated evidence. |
-| High native RTT and heartbeat deviations on both endpoints | A shared path or local scheduling issue is plausible, but this cannot isolate a segment by itself. |
-| Normal transport RTT with slow chat/signaling | Application handlers, queues, namespace processing and origin services require application-level correlation or server-side telemetry. |
-| Slow video/audio with low signaling RTT | Media may use a distinct path (WebRTC, HLS or another delivery protocol), requiring media-specific metrics. |
-
-A CDN or reverse proxy may terminate TLS and WebSockets, respond to control frames itself, or forward frames to an origin. A native Pong measures the path to its responder, which may be the CDN edge or upstream server. HTTP 50–1000 ms variation cannot by itself tell you the CDN-to-origin contribution. This client has no direct access to origin processing, TCP retransmission counts, congestion windows, CDN cache timing, or local scheduling-delay decomposition. Mac local CPU load, sleep, application scheduling and TCP head-of-line blocking all affect observed RTT; compare with browser performance and OS network telemetry.
-
-Actual webinar media quality requires separate evidence. For WebRTC inspect existing Chrome WebRTC internals / getStats-derived data for bitrate, packet loss, jitter, jitter-buffer delay, frame drops and freezes. For HLS inspect segment download duration, buffer level, rendition switches and stalls. Do this using existing browser observation without sending application events. The named sockets may be chat, signaling, presence or room-management connections; their message protocol alone cannot establish the media transport.
-
-Protocol references: [Engine.IO v4 specification](https://github.com/socketio/engine.io-protocol), [Socket.IO protocol](https://github.com/socketio/socket.io-protocol), [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455), [tokio-tungstenite API](https://docs.rs/tokio-tungstenite/0.28.0/tokio_tungstenite/), [ratatui API](https://docs.rs/ratatui/0.29.0/ratatui/).
-
-## Local development and verification
-
-Use two terminals for the mock servers (both loopback). The raw mock frame writer controls Pongs explicitly to model late, dropped and out-of-order responses; automatic library-generated Pongs cannot bypass the simulation.
+All automated network integration tests use loopback only. Start two mocks:
 
 ```sh
 cargo run --example mock_server -- --listen 127.0.0.1:9001 --latency-ms 5
-cargo run --example mock_server -- --listen 127.0.0.1:9002 --latency-ms 150 --jitter-ms 70 --spike-every 5 --spike-ms 350 --drop-every 7
-```
-
-In another terminal:
-
-```sh
+cargo run --example mock_server -- --listen 127.0.0.1:9002 --latency-ms 150 --jitter-ms 70 --drop-every 7
 cargo run -- --config examples/local.toml --tui
-cargo run -- --config examples/local.toml --count 10 --no-color --csv local.csv --jsonl local.jsonl
 ```
 
-Additional mock flags include `--delay-every 2 --delay-ms 3500`, `--heartbeat-ms 0`, `--disconnect-after 3`, `--reject` and `--malformed`. Delaying alternating Pongs by longer than the probe interval allows later sequences to return first. With shorter probe timeouts, the delayed responses become late Pongs. The mock never binds beyond loopback.
+Additional mock flags simulate spikes, delayed/missing Pongs, malformed packets,
+auth rejection, abnormal disconnections and missed heartbeats.
 
 ```sh
 cargo fmt --all --check
@@ -221,68 +373,8 @@ cargo test --all-features
 cargo build --release
 ```
 
-All automated network tests use ephemeral loopback ports, never the Alocom configuration. An execution sandbox may need permission for the local server bind.
-
-### Verification on Apple Silicon
-
-The project was built and verified locally on macOS arm64 with Rust 1.90.0. The five requested Cargo commands completed successfully, including Clippy with warnings denied and an optimized release build. The tests reported **16 passed, 0 failed** (nine unit tests and seven integration tests).
-
-A separate release-binary smoke test used two loopback mock servers with a 250 ms probe interval and 500 ms timeout. One run reported:
-
-| Mock endpoint | Timely Pongs | Timeouts | Late Pongs | Average RTT |
-| --- | ---: | ---: | ---: | ---: |
-| Fixed 5 ms delay | 10 | 0 | 0 | 6.66 ms |
-| 160 ms + jitter, dropped/delayed responses | 5 | 5 | 2 | 188.74 ms |
-
-The smoke test verified both log formats, rotation, summary files and color-free redirected output. The release dashboard was exercised in a 144×42 pseudo-terminal, then resized to 100×40. The captured terminal rendering showed both endpoint panels, P95/P99, colored RTT/jitter graphs, heartbeat metrics, histogram counts and recent events. Pause, graph/log/help toggles, selection, reset and quit were exercised; the alternate screen and original terminal attributes were restored on exit. The passive observer was tested with simulated page and browser-level CDP targets. Those tests did not access a real browser or live production endpoints.
-
-The passive TUI was additionally exercised with a loopback-only simulated browser debugger. The terminal smoke test verified both stable socket panels, frame-rate graphs, heartbeat interval and browser response metrics, pause, resize, reset, quit, and terminal restoration.
-
-### Media and network health
-
-The passive TUI includes a host and media overview. Press `m` to switch between
-the WebSocket view and the media/network detail view. The host sampler reads
-local interface counters, system CPU and memory, and the macOS aggregate TCP
-retransmission counter where permitted. Interface rates are measured throughput
-in megabits per second. A VPN and its underlying interface may show overlapping
-traffic; the graph uses the busiest interface rather than summing them. No
-bandwidth tests, download probes or application traffic are sent.
-
-The CDP Media domain provides player properties and observed buffering/errors,
-when Chromium exposes them. HTTP media throughput counts only requests marked
-Media by CDP and is not a WebRTC bitrate measurement. Existing players can be
-reported by Media.enable. Players may expose resolution, bitrate and frame
-rate, but WebRTC RTP statistics are not available through the CDP Media domain.
-
-For RTP stats, open `brave://webrtc-internals` in a separate tab and use its
-**Download the PeerConnection updates and stats data** control. Save the JSON to
-a file you explicitly choose. Do not enable audio recording or packet recording.
-The observer can read that file and refresh its measurements when you replace
-it with a newer export. Only the peer connections matching the selected page URL
-are considered. The dashboard shows export age; this is a snapshot of browser
-telemetry, not a live getStats subscription. The input dump itself may contain
-private URLs and network details, so keep it private.
-
-```sh
-wsping --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
-  --cdp-target 'https://example.org/webinar' --tui \
-  --rtc-dump /path/to/webrtc_internals_dump.txt \
-  --diagnostic-report "diagnostics-$(date +%Y%m%d-%H%M%S).jsonl"
-```
-
-Omit `--rtc-dump` to observe available browser media and host measurements
-without an export. The optional JSONL report includes UTC timestamps, WebSocket
-metrics, media metrics and host throughput, aligned by snapshot. It contains no
-application payloads or complete authenticated URLs. Existing report files are
-protected against overwriting. Use `--health-cpu-percent 85`, `--health-memory-percent 90`,
-`--health-loss-percent 3`, and `--health-jitter-ms 30` to set warning thresholds.
-The colored indicators are operational heuristics, not a guarantee of media
-quality. Packet loss is the change in RTP lost packets divided by the change in
-received plus lost packets; bitrate and jitter-buffer delay use counter deltas
-where timestamps and both samples are available. Candidate-pair RTT and bandwidth
-estimates are displayed only for one unambiguous nominated successful pair.
-
-Sources: [CDP Media domain](https://chromedevtools.github.io/devtools-protocol/tot/Media/),
-[Chrome media panel](https://developer.chrome.com/docs/devtools/media-panel/).
-
-The recent-event panel records threshold transitions for host CPU/memory, observed media buffering, fresh RTP loss/jitter and heartbeat deadlines. For pre-existing sockets whose opening handshake was unavailable, a heartbeat alert uses the observed average plus five seconds and is explicitly identified as a heuristic. A stale WebRTC export is displayed in gray.
+The existing-session WebSocket observer was previously exercised against a live
+session with the operator's authorization. New media interval, path timing and
+dashboard functionality is tested independently using synthetic browser data
+and local mock servers. Live WebRTC internals compatibility varies by Chromium
+version; the real production media path is not used for development tests.

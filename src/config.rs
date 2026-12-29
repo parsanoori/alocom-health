@@ -46,6 +46,23 @@ pub struct Cli {
     /// Optional exported chrome://webrtc-internals JSON dump, refreshed when replaced.
     #[arg(long, requires = "cdp_target")]
     pub rtc_dump: Option<PathBuf>,
+    /// Sample browser-owned stats already buffered in an open webrtc-internals tab.
+    #[arg(long, requires = "cdp_target", conflicts_with = "rtc_dump")]
+    pub webrtc_live: bool,
+    #[arg(long, default_value = "5s", value_parser = humantime::parse_duration)]
+    pub rtc_interval: Duration,
+    /// Optional TCP and verified TLS handshake probes to an explicit host.
+    #[arg(long)]
+    pub probe_host: Option<String>,
+    #[arg(long, default_value_t = 443, value_parser = clap::value_parser!(u16).range(1..))]
+    pub probe_port: u16,
+    #[arg(long, default_value = "30s", value_parser = humantime::parse_duration)]
+    pub probe_interval: Duration,
+    /// Optional regular ICMP echo probes to an explicit host.
+    #[arg(long)]
+    pub icmp_host: Option<String>,
+    #[arg(long, default_value = "5s", value_parser = humantime::parse_duration)]
+    pub icmp_interval: Duration,
     /// Write timestamped passive diagnostic snapshots as JSONL.
     #[arg(long)]
     pub diagnostic_report: Option<PathBuf>,

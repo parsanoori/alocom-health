@@ -41,10 +41,39 @@ async fn main() -> Result<()> {
                 && thresholds.jitter_ms > 0.0,
             "invalid health thresholds"
         );
+        anyhow::ensure!(
+            (Duration::from_secs(3)..=Duration::from_secs(60)).contains(&cli.rtc_interval),
+            "RTC interval must be 3–60 seconds"
+        );
+        anyhow::ensure!(
+            (Duration::from_secs(15)..=Duration::from_secs(3600)).contains(&cli.probe_interval),
+            "handshake probe interval must be 15 seconds–1 hour"
+        );
+        anyhow::ensure!(
+            (Duration::from_secs(5)..=Duration::from_secs(3600)).contains(&cli.icmp_interval),
+            "ICMP interval must be 5 seconds–1 hour"
+        );
+        let probe_host = cli
+            .probe_host
+            .as_deref()
+            .map(wsping::path_metrics::validate_host)
+            .transpose()?;
+        let icmp_host = cli
+            .icmp_host
+            .as_deref()
+            .map(wsping::path_metrics::validate_host)
+            .transpose()?;
         let options = passive::DiagnosticOptions {
             rtc_dump: cli.rtc_dump.clone(),
             report: cli.diagnostic_report.clone(),
             thresholds,
+            webrtc_live: cli.webrtc_live,
+            rtc_interval: cli.rtc_interval,
+            probe_host,
+            probe_port: cli.probe_port,
+            probe_interval: cli.probe_interval,
+            icmp_host,
+            icmp_interval: cli.icmp_interval,
         };
         return passive::run_target_diagnostics(
             &address,
@@ -55,7 +84,13 @@ async fn main() -> Result<()> {
         )
         .await;
     }
-    if cli.cdp_target.is_some() || cli.rtc_dump.is_some() || cli.diagnostic_report.is_some() {
+    if cli.cdp_target.is_some()
+        || cli.rtc_dump.is_some()
+        || cli.diagnostic_report.is_some()
+        || cli.webrtc_live
+        || cli.probe_host.is_some()
+        || cli.icmp_host.is_some()
+    {
         anyhow::bail!("--cdp-target requires --cdp or --cdp-active-port");
     }
     let (settings, endpoints) = Config::load(&cli)?;
