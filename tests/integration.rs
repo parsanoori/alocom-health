@@ -4,7 +4,7 @@ use tokio::{
     sync::{mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
-use wsping::{
+use acstats::{
     config::{EndpointConfig, Settings},
     mock::{MockOptions, serve},
     monitor::{backoff, spawn},
@@ -31,7 +31,7 @@ async fn run_mock(
     options: MockOptions,
     settings: Settings,
     cancel_after: Option<Duration>,
-) -> wsping::statistics::Snapshot {
+) -> acstats::statistics::Snapshot {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server_stop = CancellationToken::new();
@@ -190,7 +190,7 @@ async fn passive_cdp_only_enables_network() {
             assert!(message.is_close());
         }
     });
-    tokio::time::timeout(Duration::from_secs(2), wsping::passive::run(&address, stop))
+    tokio::time::timeout(Duration::from_secs(2), acstats::passive::run(&address, stop))
         .await
         .unwrap()
         .unwrap();
@@ -264,7 +264,7 @@ async fn passive_browser_debugger_attaches_only_selected_page() {
     });
     tokio::time::timeout(
         Duration::from_secs(2),
-        wsping::passive::run_target(&address, Some("https://example.invalid/webinar"), stop),
+        acstats::passive::run_target(&address, Some("https://example.invalid/webinar"), stop),
     )
     .await
     .unwrap()
@@ -351,15 +351,15 @@ async fn live_rtc_reads_only_verified_internal_context() {
             assert!(message.is_close());
         }
     });
-    let path = std::env::temp_dir().join(format!("wsping-test-{}.jsonl", rand::random::<u64>()));
-    let options = wsping::passive::DiagnosticOptions {
+    let path = std::env::temp_dir().join(format!("acstats-test-{}.jsonl", rand::random::<u64>()));
+    let options = acstats::passive::DiagnosticOptions {
         webrtc_live: true,
         report: Some(path.clone()),
         ..Default::default()
     };
     tokio::time::timeout(
         Duration::from_secs(7),
-        wsping::passive::run_target_diagnostics(
+        acstats::passive::run_target_diagnostics(
             &address,
             Some("https://example.invalid/webinar"),
             stop,

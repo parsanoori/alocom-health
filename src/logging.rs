@@ -71,7 +71,7 @@ impl Rotating {
     fn new(path: &Path, limit: u64, keep: usize, csv: bool) -> Result<Self> {
         let path = if path.is_dir() {
             path.join(format!(
-                "wsping-{}.{}",
+                "acstats-{}.{}",
                 Utc::now().format("%Y%m%dT%H%M%S%.3fZ"),
                 if csv { "csv" } else { "jsonl" }
             ))

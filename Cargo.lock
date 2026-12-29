@@ -3,6 +3,37 @@
 version = 4
 
 [[package]]
+name = "acstats"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "chrono",
+ "clap",
+ "crossterm",
+ "csv",
+ "futures-util",
+ "hdrhistogram",
+ "humantime",
+ "rand",
+ "ratatui",
+ "rpassword",
+ "rustls",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tokio-util",
+ "toml",
+ "tracing",
+ "url",
+ "webpki-roots",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2099,37 +2130,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "wsping"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "chrono",
- "clap",
- "crossterm",
- "csv",
- "futures-util",
- "hdrhistogram",
- "humantime",
- "rand",
- "ratatui",
- "rpassword",
- "rustls",
- "secrecy",
- "serde",
- "serde_json",
- "sysinfo",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "tokio-util",
- "toml",
- "tracing",
- "url",
- "webpki-roots",
-]
 
 [[package]]
 name = "yoke"

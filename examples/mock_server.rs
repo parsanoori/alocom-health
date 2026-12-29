@@ -2,7 +2,7 @@ use clap::Parser;
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use wsping::mock::{MockOptions, serve};
+use acstats::mock::{MockOptions, serve};
 
 #[derive(Parser)]
 struct Args {

@@ -131,7 +131,7 @@ impl Dashboard {
             let header = vec![
                 Line::from(vec![
                     Span::styled(
-                        " WSPING ",
+                        " ACSTATS ",
                         Style::default()
                             .fg(Color::Black)
                             .bg(Color::Cyan)
@@ -234,7 +234,7 @@ impl Dashboard {
             let rows=Layout::vertical([Constraint::Length(2),Constraint::Min(0),Constraint::Length(path_height),Constraint::Length(support_height),Constraint::Length(log_height),Constraint::Length(1)]).split(size);
             let d=&snapshot.diagnostics;
             let health=if d.media.players.iter().any(|p|p.buffering==Some(true)){PlaybackHealth::Poor}else{playback_health(&d.rtc,&d.thresholds)};
-            let title=Line::from(vec![Span::styled(" WSPING ",Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),Span::styled("  MEDIA HEALTH ",Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),Span::styled(format!(" ● {} ",health.label()),Style::default().fg(health_color(health)).add_modifier(Modifier::BOLD)),Span::raw(" estimated playback status")]);
+            let title=Line::from(vec![Span::styled(" ACSTATS ",Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)),Span::styled("  MEDIA HEALTH ",Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),Span::styled(format!(" ● {} ",health.label()),Style::default().fg(health_color(health)).add_modifier(Modifier::BOLD)),Span::raw(" estimated playback status")]);
             let status=Line::from(format!(" {}  •  {:.0}s  •  RTC source: {}  •  age {}s",if paused{"PAUSED"}else{"LIVE"},snapshot.elapsed_s,if d.rtc.source.is_empty(){"unavailable"}else{&d.rtc.source},fmt(d.rtc.age_s)));
             f.render_widget(Paragraph::new(vec![title,status]),rows[0]);
             media_panel(f,rows[1],snapshot,&tracks,selected,details,graphs);

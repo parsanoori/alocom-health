@@ -1,4 +1,4 @@
-# wsping · Webinar playback and network monitor
+# acstats · Webinar playback and network monitor
 
 A macOS diagnostic CLI focused on **voice and video playback quality**. The
 dashboard puts incoming WebRTC media first, then TLS connection setup, TCP
@@ -25,7 +25,7 @@ Build and run:
 ```zsh
 cargo build --release --locked
 read -r 'WEBINAR_URL?Exact existing page URL: '
-./target/release/wsping \
+./target/release/acstats \
   --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
   --cdp-target "$WEBINAR_URL" \
   --webrtc-live --rtc-interval 5s \
@@ -78,7 +78,7 @@ interface compresses panels at smaller terminal sizes.
 ### Playback rating
 
 Alocom publicly describes a connection-status feature, but its exact thresholds,
-input metrics and averaging algorithm were not established. wsping's English
+input metrics and averaging algorithm were not established. acstats's English
 labels are a separate, documented **playback estimate**, based on the most
 recent valid browser-measured interval.
 
@@ -147,7 +147,7 @@ JSON/text export rather than compressed output. Keep it private; raw dumps can
 contain IP addresses, URLs, ICE details and session metadata. Supply the path:
 
 ```sh
-wsping --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
+acstats --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
   --cdp-target 'https://example.org/webinar' --rtc-dump /path/to/webrtc_internals_dump.txt --tui
 ```
 
@@ -213,7 +213,7 @@ For example:
 read -r 'WEBINAR_URL?Exact existing page URL: '
 read -r 'PROBE_HOST?Approved TLS/TCP test hostname: '
 read -r 'ICMP_HOST?Approved ICMP test hostname/IP: '
-./target/release/wsping \
+./target/release/acstats \
   --cdp-active-port "$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DevToolsActivePort" \
   --cdp-target "$WEBINAR_URL" --webrtc-live --tui \
   --probe-host "$PROBE_HOST" --probe-port 443 --probe-interval 30s \
@@ -255,7 +255,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 rustup update stable
 cargo build --release --locked
-./target/release/wsping --help
+./target/release/acstats --help
 ```
 
 If the AWS-LC build requests CMake, install it with `brew install cmake`.
@@ -271,8 +271,8 @@ cargo build --release --locked --target aarch64-apple-darwin
 cargo build --release --locked --target x86_64-apple-darwin
 ```
 
-The default release binary is `target/release/wsping`. Explicit target binaries
-are under `target/<target>/release/wsping`. Apple Silicon is verified locally;
+The default release binary is `target/release/acstats`. Explicit target binaries
+are under `target/<target>/release/acstats`. Apple Silicon is verified locally;
 Intel builds require verification on Intel hardware.
 
 ## 6. Advanced active WebSocket mode
@@ -291,9 +291,9 @@ administrator events.
 
 ```sh
 cp config.example.toml config.toml
-wsping --config config.toml --tui --transport-only
-wsping --config config.toml --interval 1s --timeout 3s --window 60s --count 30
-wsping --config config.toml --duration 30m --csv results.csv --jsonl results.jsonl --no-color
+acstats --config config.toml --tui --transport-only
+acstats --config config.toml --interval 1s --timeout 3s --window 60s --count 30
+acstats --config config.toml --duration 30m --csv results.csv --jsonl results.jsonl --no-color
 ```
 
 Defaults: one probe per second, three-second deadline, 60-second window, four

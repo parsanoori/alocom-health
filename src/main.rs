@@ -3,7 +3,7 @@ use clap::Parser;
 use std::{collections::VecDeque, io::IsTerminal, time::Duration};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
-use wsping::{
+use acstats::{
     config::{Cli, Config},
     logging::{Event, Logs},
     monitor, passive,
@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
     };
     if let Some(address) = debug_address {
         start_deadline(cli.duration, &stop);
-        let thresholds = wsping::diagnostics::HealthThresholds {
+        let thresholds = acstats::diagnostics::HealthThresholds {
             cpu_percent: cli.health_cpu_percent,
             memory_percent: cli.health_memory_percent,
             loss_percent: cli.health_loss_percent,
@@ -56,12 +56,12 @@ async fn main() -> Result<()> {
         let probe_host = cli
             .probe_host
             .as_deref()
-            .map(wsping::path_metrics::validate_host)
+            .map(acstats::path_metrics::validate_host)
             .transpose()?;
         let icmp_host = cli
             .icmp_host
             .as_deref()
-            .map(wsping::path_metrics::validate_host)
+            .map(acstats::path_metrics::validate_host)
             .transpose()?;
         let options = passive::DiagnosticOptions {
             rtc_dump: cli.rtc_dump.clone(),
